@@ -1,6 +1,7 @@
 package blade
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -23,6 +24,30 @@ type Translator interface {
 type Env struct {
 	Translate Translator // nil leaves messages untranslated
 	Now       Date
+
+	// Functions are called as name(...). They take precedence over built-ins.
+	Functions map[string]Func
+	// Statics are called as Class::method(...) and keyed that way, with or
+	// without the namespace of the class.
+	Statics map[string]Func
+	// Constants are read as NAME or Class::NAME.
+	Constants map[string]Val
+	// Directives are custom directives, keyed without "@": the result of
+	// @name(...) is printed unescaped.
+	Directives map[string]Func
+	// Conditions are custom conditionals, like Blade::if: @name(...) ...
+	// @else ... @endname.
+	Conditions map[string]Func
+	// Services are what @inject('variable', 'Name') assigns, keyed by Name.
+	Services map[string]Val
+	// Shared variables are visible in every view and component, like
+	// View::share.
+	Shared Scope
+	// NoDoubleEncode makes {{ }} leave existing HTML entities as they are,
+	// like Blade::withoutDoubleEncoding.
+	NoDoubleEncode bool
+
+	state *renderState
 }
 
 // ExprKind identifies an expression AST node.
@@ -46,6 +71,15 @@ const (
 	ExprCall
 	ExprStaticCall
 	ExprMethod
+	ExprProperty
+	ExprCompare
+	ExprArithmetic
+	ExprNegate
+	ExprXor
+	ExprAssign
+	ExprStep
+	ExprConstant
+	ExprCondition
 )
 
 // CastKind identifies a PHP type cast.
@@ -55,6 +89,8 @@ const (
 	CastInt CastKind = iota
 	CastString
 	CastBool
+	CastFloat
+	CastArray
 )
 
 // ArrayItem is one element in a PHP array literal `[k => v]` or `[v]`.
@@ -80,6 +116,8 @@ type Expr struct {
 	Cast       CastKind
 	Args       []*Expr
 	ArrayItems []ArrayItem
+	Op         string // operator of a comparison, arithmetic or assignment
+	NullSafe   bool   // part of a ?-> chain
 }
 
 // ---- lexer ----
@@ -93,17 +131,21 @@ const (
 	tokInt
 	tokFloat
 	tokOp
+	tokInterp
 )
 
 type token struct {
-	kind tokenKind
-	str  string
-	intV int64
-	fltV float64
+	kind  tokenKind
+	str   string
+	intV  int64
+	fltV  float64
+	parts []interpPart
 }
 
 var operators = []string{
-	"===", "!==", "??", "&&", "||", "==", "!=", "=>", "->", "::", "(", ")", "[", "]", ",", "?", ":", "!", ".", "-",
+	"===", "!==", "<=>", "??=", "?->", "??", "&&", "||", "==", "!=", "<>", "<=", ">=", "=>", "->", "::",
+	"++", "--", "+=", "-=", ".=", "*=", "/=",
+	"|", "&", "(", ")", "[", "]", ",", "?", ":", "!", ".", "-", "+", "*", "/", "%", "<", ">", "=", ";",
 }
 
 func lex(source string) ([]token, error) {
@@ -115,6 +157,20 @@ func lex(source string) ([]token, error) {
 		ch := chars[i]
 		if unicode.IsSpace(ch) {
 			i++
+			continue
+		}
+		if ch == '#' || (ch == '/' && i+1 < len(chars) && chars[i+1] == '/') {
+			for i < len(chars) && chars[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < len(chars) && chars[i+1] == '*' {
+			end := i + 2
+			for end+1 < len(chars) && (chars[end] != '*' || chars[end+1] != '/') {
+				end++
+			}
+			i = min(end+2, len(chars))
 			continue
 		}
 		if ch == '$' {
@@ -129,11 +185,15 @@ func lex(source string) ([]token, error) {
 			continue
 		}
 		if ch == '\'' || ch == '"' {
-			text, next, err := lexString(chars, i, source)
+			text, parts, next, err := lexString(chars, i, source)
 			if err != nil {
 				return nil, err
 			}
-			tokens = append(tokens, token{kind: tokStr, str: text})
+			if parts != nil {
+				tokens = append(tokens, token{kind: tokInterp, parts: parts})
+			} else {
+				tokens = append(tokens, token{kind: tokStr, str: text})
+			}
 			i = next
 			continue
 		}
@@ -195,15 +255,32 @@ func takeWhile(chars []rune, start int, accept func(rune) bool) (string, int) {
 	return string(chars[start:end]), end
 }
 
-func lexString(chars []rune, start int, source string) (string, int, error) {
+// interpPart is a piece of a double-quoted string with variables in it: either
+// literal text or PHP source.
+type interpPart struct {
+	text   string
+	source string
+}
+
+func lexString(chars []rune, start int, source string) (string, []interpPart, int, error) {
 	quote := chars[start]
 	var b strings.Builder
+	var parts []interpPart
 	i := start + 1
+	isName := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
+	isNameStart := func(r rune) bool { return unicode.IsLetter(r) || r == '_' }
+	embed := func(code string) {
+		parts = append(parts, interpPart{text: b.String()}, interpPart{source: code})
+		b.Reset()
+	}
 
 	for i < len(chars) {
 		ch := chars[i]
 		if ch == quote {
-			return b.String(), i + 1, nil
+			if parts != nil {
+				parts = append(parts, interpPart{text: b.String()})
+			}
+			return b.String(), parts, i + 1, nil
 		}
 		if ch == '\\' && i+1 < len(chars) {
 			next := chars[i+1]
@@ -234,16 +311,52 @@ func lexString(chars []rune, start int, source string) (string, int, error) {
 				}
 			}
 		}
-		if quote == '"' && ch == '$' && i+1 < len(chars) {
-			next := chars[i+1]
-			if unicode.IsLetter(next) || next == '_' || next == '{' {
-				return "", 0, NewError(fmt.Sprintf("Unsupported PHP in `%s`: variable interpolation in a double-quoted string", source))
+		if quote == '"' && ch == '$' && i+1 < len(chars) && isNameStart(chars[i+1]) {
+			// "$name", "$name[key]" and "$name->property"
+			name, end := takeWhile(chars, i+1, isName)
+			code := "$" + name
+			switch {
+			case end < len(chars) && chars[end] == '[':
+				key, after := takeWhile(chars, end+1, func(r rune) bool { return r != ']' && r != '"' })
+				if after < len(chars) && chars[after] == ']' {
+					if key != "" && isNameStart([]rune(key)[0]) {
+						key = "'" + key + "'"
+					}
+					code, end = code+"["+key+"]", after+1
+				}
+			case end+2 < len(chars) && chars[end] == '-' && chars[end+1] == '>' && isNameStart(chars[end+2]):
+				prop, after := takeWhile(chars, end+2, isName)
+				code, end = code+"->"+prop, after
 			}
+			embed(code)
+			i = end
+			continue
+		}
+		if quote == '"' && ch == '{' && i+1 < len(chars) && chars[i+1] == '$' {
+			depth, end := 0, i
+			for ; end < len(chars); end++ {
+				if chars[end] == '{' {
+					depth++
+				} else if chars[end] == '}' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				}
+			}
+			if end < len(chars) {
+				embed(string(chars[i+1 : end]))
+				i = end + 1
+				continue
+			}
+		}
+		if quote == '"' && ch == '$' && i+1 < len(chars) && chars[i+1] == '{' {
+			return "", nil, 0, NewError(fmt.Sprintf("Unsupported PHP in `%s`: ${} interpolation", source))
 		}
 		b.WriteRune(ch)
 		i++
 	}
-	return "", 0, NewError(fmt.Sprintf("Unterminated string in `%s`", source))
+	return "", nil, 0, NewError(fmt.Sprintf("Unterminated string in `%s`", source))
 }
 
 // ---- parser ----
@@ -377,6 +490,69 @@ func (p *parser) expectOp(op string) error {
 	return p.err(fmt.Sprintf("expected `%s`", op))
 }
 
+// Binding powers, lowest first, in PHP's order.
+const (
+	powOr uint8 = iota + 1
+	powXor
+	powAnd
+	powAssign
+	powTernary
+	powCoalesce
+	powBoolOr
+	powBoolAnd
+	powBitOr
+	powBitAnd
+	powEquality
+	powComparison
+	powConcat
+	powAdditive
+	powMultiplicative
+)
+
+func infixPower(tok token) uint8 {
+	if tok.kind == tokIdent {
+		switch strings.ToLower(tok.str) {
+		case "or":
+			return powOr
+		case "xor":
+			return powXor
+		case "and":
+			return powAnd
+		}
+		return 0
+	}
+	if tok.kind != tokOp {
+		return 0
+	}
+	switch tok.str {
+	case "=", "+=", "-=", ".=", "*=", "/=", "??=":
+		return powAssign
+	case "?":
+		return powTernary
+	case "??":
+		return powCoalesce
+	case "||":
+		return powBoolOr
+	case "&&":
+		return powBoolAnd
+	case "|":
+		return powBitOr
+	case "&":
+		return powBitAnd
+	case "==", "!=", "<>", "===", "!==", "<=>":
+		return powEquality
+	case "<", "<=", ">", ">=":
+		return powComparison
+	case ".":
+		return powConcat
+	case "+", "-":
+		return powAdditive
+	case "*", "/", "%":
+		return powMultiplicative
+	}
+	return 0
+}
+
 func (p *parser) expression(minPower uint8) (*Expr, error) {
 	left, err := p.unary()
 	if err != nil {
@@ -385,37 +561,36 @@ func (p *parser) expression(minPower uint8) (*Expr, error) {
 
 	for {
 		tok, ok := p.peek()
-		if !ok || tok.kind != tokOp {
+		if !ok {
 			break
 		}
-		var power uint8
-		rightAssoc := false
-		switch tok.str {
-		case "?":
-			power = 1
-		case "??":
-			power = 2
-			rightAssoc = true
-		case "||":
-			power = 3
-		case "&&":
-			power = 4
-		case "==", "!=", "===", "!==":
-			power = 5
-		case ".":
-			power = 6
-		default:
-			return left, nil
+		power := infixPower(tok)
+		if power == 0 {
+			break
+		}
+		// An assignment binds to the variable before it, whatever is further
+		// left: `!$x = f()` assigns first.
+		if power == powAssign {
+			if left.Kind != ExprVar {
+				return nil, p.err("only a variable can be assigned to")
+			}
+			p.pos++
+			right, err := p.expression(powAssign)
+			if err != nil {
+				return nil, err
+			}
+			left = &Expr{Kind: ExprAssign, Name: left.Name, Op: tok.str, Right: right}
+			continue
 		}
 		if power < minPower {
 			break
 		}
 		p.pos++
 
-		if tok.str == "?" {
+		if tok.str == "?" && tok.kind == tokOp {
 			var whenTrue *Expr
 			if !p.eatOp(":") {
-				branch, err := p.expression(2)
+				branch, err := p.expression(powAssign)
 				if err != nil {
 					return nil, err
 				}
@@ -424,7 +599,7 @@ func (p *parser) expression(minPower uint8) (*Expr, error) {
 				}
 				whenTrue = branch
 			}
-			whenFalse, err := p.expression(2)
+			whenFalse, err := p.expression(powCoalesce)
 			if err != nil {
 				return nil, err
 			}
@@ -433,34 +608,43 @@ func (p *parser) expression(minPower uint8) (*Expr, error) {
 		}
 
 		nextMin := power + 1
-		if rightAssoc {
+		if power == powCoalesce {
 			nextMin = power
 		}
 		right, err := p.expression(nextMin)
 		if err != nil {
 			return nil, err
 		}
-		switch tok.str {
+		node := &Expr{Left: left, Right: right, Op: tok.str}
+		switch op := strings.ToLower(tok.str); op {
 		case "??":
-			left = &Expr{Kind: ExprCoalesce, Left: left, Right: right}
-		case "||":
-			left = &Expr{Kind: ExprOr, Left: left, Right: right}
-		case "&&":
-			left = &Expr{Kind: ExprAnd, Left: left, Right: right}
+			node.Kind = ExprCoalesce
+		case "||", "or":
+			node.Kind = ExprOr
+		case "&&", "and":
+			node.Kind = ExprAnd
+		case "xor":
+			node.Kind = ExprXor
 		case ".":
-			left = &Expr{Kind: ExprConcat, Left: left, Right: right}
-		case "==":
-			left = &Expr{Kind: ExprEqual, Left: left, Right: right, Strict: false, Negate: false}
-		case "!=":
-			left = &Expr{Kind: ExprEqual, Left: left, Right: right, Strict: false, Negate: true}
-		case "===":
-			left = &Expr{Kind: ExprEqual, Left: left, Right: right, Strict: true, Negate: false}
-		case "!==":
-			left = &Expr{Kind: ExprEqual, Left: left, Right: right, Strict: true, Negate: true}
+			node.Kind = ExprConcat
+		case "==", "!=", "<>", "===", "!==":
+			node.Kind = ExprEqual
+			node.Strict = len(op) == 3
+			node.Negate = op[0] == '!' || op == "<>"
+		case "<", "<=", ">", ">=", "<=>":
+			node.Kind = ExprCompare
+		default:
+			node.Kind = ExprArithmetic
 		}
+		left = node
 	}
 
 	return left, nil
+}
+
+var casts = map[string]CastKind{
+	"int": CastInt, "integer": CastInt, "string": CastString, "bool": CastBool, "boolean": CastBool,
+	"float": CastFloat, "double": CastFloat, "array": CastArray,
 }
 
 func (p *parser) unary() (*Expr, error) {
@@ -482,25 +666,22 @@ func (p *parser) unary() (*Expr, error) {
 		if inner.Kind == ExprLit && inner.Lit.Kind == KindFloat {
 			return &Expr{Kind: ExprLit, Lit: FloatVal(-inner.Lit.Float)}, nil
 		}
-		return nil, p.err("a minus sign before something other than a number")
+		return &Expr{Kind: ExprNegate, Left: inner}, nil
+	}
+	for _, op := range []string{"++", "--"} {
+		if p.eatOp(op) {
+			tok, err := p.next()
+			if err != nil || tok.kind != tokVar {
+				return nil, p.err("only a variable can be incremented")
+			}
+			return &Expr{Kind: ExprStep, Name: tok.str, Op: op, Strict: true}, nil
+		}
 	}
 	if p.pos+2 < len(p.tokens) &&
 		p.tokens[p.pos].kind == tokOp && p.tokens[p.pos].str == "(" &&
 		p.tokens[p.pos+1].kind == tokIdent &&
 		p.tokens[p.pos+2].kind == tokOp && p.tokens[p.pos+2].str == ")" {
-		var cast CastKind
-		matched := true
-		switch p.tokens[p.pos+1].str {
-		case "int", "integer":
-			cast = CastInt
-		case "string":
-			cast = CastString
-		case "bool", "boolean":
-			cast = CastBool
-		default:
-			matched = false
-		}
-		if matched {
+		if cast, ok := casts[strings.ToLower(p.tokens[p.pos+1].str)]; ok {
 			p.pos += 3
 			inner, err := p.unary()
 			if err != nil {
@@ -517,8 +698,10 @@ func (p *parser) postfix() (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
+	nullSafe := false
 	for {
-		if p.eatOp("[") {
+		switch {
+		case p.eatOp("["):
 			idx, err := p.expression(0)
 			if err != nil {
 				return nil, err
@@ -526,32 +709,46 @@ func (p *parser) postfix() (*Expr, error) {
 			if err := p.expectOp("]"); err != nil {
 				return nil, err
 			}
-			expr = &Expr{Kind: ExprIndex, Left: expr, Right: idx}
-		} else if p.eatOp("->") {
+			expr = &Expr{Kind: ExprIndex, Left: expr, Right: idx, NullSafe: nullSafe}
+		case p.eatOp("->") || p.peekNullSafe(&nullSafe):
 			tok, err := p.next()
 			if err != nil || tok.kind != tokIdent {
-				return nil, p.err("a method name is missing")
+				return nil, p.err("a property or method name is missing")
 			}
-			if err := p.expectOp("("); err != nil {
-				return nil, err
+			if !p.eatOp("(") {
+				expr = &Expr{Kind: ExprProperty, Left: expr, Name: tok.str, NullSafe: nullSafe}
+				continue
 			}
 			args, err := p.arguments()
 			if err != nil {
 				return nil, err
 			}
-			expr = &Expr{Kind: ExprMethod, Left: expr, Method: tok.str, Args: args}
-		} else {
+			expr = &Expr{Kind: ExprMethod, Left: expr, Method: tok.str, Args: args, NullSafe: nullSafe}
+		case expr.Kind == ExprVar && p.eatOp("++"):
+			expr = &Expr{Kind: ExprStep, Name: expr.Name, Op: "++"}
+		case expr.Kind == ExprVar && p.eatOp("--"):
+			expr = &Expr{Kind: ExprStep, Name: expr.Name, Op: "--"}
+		default:
 			return expr, nil
 		}
 	}
 }
 
+// peekNullSafe consumes `?->` and remembers that the chain may stop at null.
+func (p *parser) peekNullSafe(nullSafe *bool) bool {
+	if p.eatOp("?->") {
+		*nullSafe = true
+		return true
+	}
+	return false
+}
+
 func (p *parser) arguments() ([]*Expr, error) {
 	var args []*Expr
-	if p.eatOp(")") {
-		return args, nil
-	}
 	for {
+		if p.eatOp(")") {
+			return args, nil
+		}
 		arg, err := p.expression(0)
 		if err != nil {
 			return nil, err
@@ -576,6 +773,18 @@ func (p *parser) primary() (*Expr, error) {
 		return &Expr{Kind: ExprVar, Name: tok.str}, nil
 	case tokStr:
 		return &Expr{Kind: ExprLit, Lit: StrVal(tok.str)}, nil
+	case tokInterp:
+		expr := &Expr{Kind: ExprLit, Lit: StrVal("")}
+		for _, part := range tok.parts {
+			piece := &Expr{Kind: ExprLit, Lit: StrVal(part.text)}
+			if part.source != "" {
+				if piece, err = Parse(part.source); err != nil {
+					return nil, err
+				}
+			}
+			expr = &Expr{Kind: ExprConcat, Left: expr, Right: piece}
+		}
+		return expr, nil
 	case tokInt:
 		return &Expr{Kind: ExprLit, Lit: IntVal(tok.intV)}, nil
 	case tokFloat:
@@ -592,7 +801,7 @@ func (p *parser) primary() (*Expr, error) {
 			return inner, nil
 		}
 		if tok.str == "[" {
-			return p.array()
+			return p.array("]")
 		}
 		return nil, p.err(fmt.Sprintf("unexpected `%s`", tok.str))
 	case tokIdent:
@@ -602,9 +811,9 @@ func (p *parser) primary() (*Expr, error) {
 	}
 }
 
-func (p *parser) array() (*Expr, error) {
+func (p *parser) array(end string) (*Expr, error) {
 	var items []ArrayItem
-	if p.eatOp("]") {
+	if p.eatOp(end) {
 		return &Expr{Kind: ExprArray, ArrayItems: items}, nil
 	}
 	for {
@@ -621,13 +830,13 @@ func (p *parser) array() (*Expr, error) {
 		} else {
 			items = append(items, ArrayItem{Value: first})
 		}
-		if p.eatOp("]") {
+		if p.eatOp(end) {
 			return &Expr{Kind: ExprArray, ArrayItems: items}, nil
 		}
 		if err := p.expectOp(","); err != nil {
 			return nil, err
 		}
-		if p.eatOp("]") {
+		if p.eatOp(end) {
 			return &Expr{Kind: ExprArray, ArrayItems: items}, nil
 		}
 	}
@@ -648,23 +857,25 @@ func (p *parser) name(name string) (*Expr, error) {
 		if err != nil || tok.kind != tokIdent {
 			return nil, p.err("a static method name is missing")
 		}
-		if err := p.expectOp("("); err != nil {
-			return nil, err
+		class := strings.TrimLeft(name, "\\")
+		if !p.eatOp("(") {
+			if strings.EqualFold(tok.str, "class") {
+				return &Expr{Kind: ExprLit, Lit: StrVal(class)}, nil
+			}
+			return &Expr{Kind: ExprConstant, Name: class + "::" + tok.str}, nil
 		}
 		args, err := p.arguments()
 		if err != nil {
 			return nil, err
 		}
-		return &Expr{
-			Kind:   ExprStaticCall,
-			Class:  strings.TrimLeft(name, "\\"),
-			Method: tok.str,
-			Args:   args,
-		}, nil
+		return &Expr{Kind: ExprStaticCall, Class: class, Method: tok.str, Args: args}, nil
 	}
 
-	if err := p.expectOp("("); err != nil {
-		return nil, err
+	if !p.eatOp("(") {
+		return &Expr{Kind: ExprConstant, Name: strings.TrimLeft(name, "\\")}, nil
+	}
+	if strings.EqualFold(name, "array") {
+		return p.array(")")
 	}
 	args, err := p.arguments()
 	if err != nil {
@@ -702,6 +913,9 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		if err != nil {
 			return NullVal(), err
 		}
+		if baseVal.IsNull() && e.NullSafe {
+			return NullVal(), nil
+		}
 		idxVal, err := e.Right.Eval(scope, env)
 		if err != nil {
 			return NullVal(), err
@@ -715,6 +929,10 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 			if !ok {
 				return NullVal(), NewError(fmt.Sprintf("Undefined array key %s", quoteKey(key)))
 			}
+			return v, nil
+		}
+		if baseVal.Kind == KindObject {
+			v, _ := baseVal.Obj.Property(key.String())
 			return v, nil
 		}
 		return NullVal(), nil
@@ -868,13 +1086,130 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		return BoolVal(!ok || !v.IsTruthy()), nil
 
 	case ExprCall:
-		return callFunction(e.Name, e.Args, scope, env)
+		vals, err := evalAll(e.Args, scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		return callFunction(e.Name, vals, env)
 
 	case ExprStaticCall:
-		return callStatic(e.Class, e.Method, e.Args, scope, env)
+		vals, err := evalAll(e.Args, scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		return callStatic(e.Class, e.Method, vals, env)
 
 	case ExprMethod:
-		return callMethod(e.Left, e.Method, e.Args, scope, env)
+		return callMethod(e, scope, env)
+
+	case ExprProperty:
+		base, err := e.Left.Eval(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		if base.IsNull() && e.NullSafe {
+			return NullVal(), nil
+		}
+		v, _, ok := property(base, e.Name)
+		if !ok {
+			return NullVal(), NewError(fmt.Sprintf("Attempt to read property %q on %s", e.Name, typeName(base)))
+		}
+		return v, nil
+
+	case ExprCompare, ExprArithmetic, ExprXor:
+		lv, err := e.Left.Eval(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		rv, err := e.Right.Eval(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		switch e.Kind {
+		case ExprXor:
+			return BoolVal(lv.IsTruthy() != rv.IsTruthy()), nil
+		case ExprArithmetic:
+			return arithmetic(e.Op, lv, rv)
+		}
+		order := compareValues(lv, rv)
+		switch e.Op {
+		case "<":
+			return BoolVal(order < 0), nil
+		case "<=":
+			return BoolVal(order <= 0), nil
+		case ">":
+			return BoolVal(order > 0), nil
+		case ">=":
+			return BoolVal(order >= 0), nil
+		}
+		return IntVal(int64(order)), nil
+
+	case ExprNegate:
+		v, err := e.Left.Eval(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		return arithmetic("*", v, IntVal(-1))
+
+	case ExprAssign:
+		old, exists := scope[e.Name]
+		if e.Op == "??=" && exists && !old.IsNull() {
+			return old, nil
+		}
+		v, err := e.Right.Eval(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		switch e.Op {
+		case "=", "??=":
+		case ".=":
+			parts, err := stringArgs([]Val{old, v}, 2)
+			if err != nil {
+				return NullVal(), err
+			}
+			v = StrVal(parts[0] + parts[1])
+		default:
+			if v, err = arithmetic(strings.TrimSuffix(e.Op, "="), old, v); err != nil {
+				return NullVal(), err
+			}
+		}
+		scope[e.Name] = v
+		return v, nil
+
+	case ExprStep:
+		old, ok := scope[e.Name]
+		if !ok {
+			return NullVal(), NewError(fmt.Sprintf("Undefined variable $%s", e.Name))
+		}
+		v, err := arithmetic(e.Op[:1], old, IntVal(1))
+		if err != nil {
+			return NullVal(), err
+		}
+		scope[e.Name] = v
+		if e.Strict { // prefix form returns the new value
+			return v, nil
+		}
+		return old, nil
+
+	case ExprConstant:
+		if v, ok := env.Constants[e.Name]; ok {
+			return v, nil
+		}
+		if n, ok := builtinConstants[e.Name]; ok {
+			return IntVal(n), nil
+		}
+		return NullVal(), NewError(fmt.Sprintf("Undefined constant \"%s\"", e.Name))
+
+	case ExprCondition:
+		fn, ok := env.Conditions[e.Name]
+		if !ok {
+			return NullVal(), NewError(fmt.Sprintf("Undefined condition @%s", e.Name))
+		}
+		vals, err := evalAll(e.Args, scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		return fn(vals)
 	}
 
 	return NullVal(), NewError("Unknown expression kind")
@@ -882,6 +1217,13 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 
 func (e *Expr) evalQuiet(scope Scope, env Env) (Val, bool, error) {
 	switch e.Kind {
+	case ExprProperty:
+		base, ok, err := e.Left.evalQuiet(scope, env)
+		if err != nil || !ok {
+			return NullVal(), false, err
+		}
+		v, found, _ := property(base, e.Name)
+		return v, found, nil
 	case ExprVar:
 		val, ok := scope[e.Name]
 		return val, ok, nil
@@ -901,6 +1243,9 @@ func (e *Expr) evalQuiet(scope Scope, env Env) (Val, bool, error) {
 		switch baseVal.Kind {
 		case KindArray:
 			v, found := baseVal.Get(key)
+			return v, found, nil
+		case KindObject:
+			v, found := baseVal.Obj.Property(key.String())
 			return v, found, nil
 		case KindStr:
 			if key.IsInt && key.Int >= 0 {
@@ -941,6 +1286,23 @@ func castValue(cast CastKind, v Val) (Val, error) {
 		return StrVal(s), nil
 	case CastInt:
 		return IntVal(ToPHPInt(v)), nil
+	case CastFloat:
+		if v.Kind == KindStr {
+			f, _ := strconv.ParseFloat(strings.TrimSpace(v.Str), 64)
+			return FloatVal(f), nil
+		}
+		if v.Kind == KindFloat {
+			return v, nil
+		}
+		return FloatVal(float64(ToPHPInt(v))), nil
+	case CastArray:
+		switch v.Kind {
+		case KindArray:
+			return v, nil
+		case KindNull:
+			return ArrayVal(nil), nil
+		}
+		return list([]Val{v}), nil
 	default:
 		return NullVal(), nil
 	}
@@ -1008,14 +1370,15 @@ func translateArgs(env Env, message Val, args []Val) (Val, error) {
 	if err != nil {
 		return NullVal(), err
 	}
+	if env.Translate == nil {
+		out, err := phpSprintf(msg, args)
+		return StrVal(out), err
+	}
 	formatArgs := make([]any, len(args))
 	for i, arg := range args {
 		if formatArgs[i], err = formatArg(arg); err != nil {
 			return NullVal(), err
 		}
-	}
-	if env.Translate == nil {
-		return StrVal(fmt.Sprintf(msg, formatArgs...)), nil
 	}
 	res, err := env.Translate.TranslateArgs(msg, formatArgs...)
 	if err != nil {
@@ -1032,14 +1395,21 @@ func arrayValues(array Val) []Val {
 	return values
 }
 
-func callFunction(name string, args []*Expr, scope Scope, env Env) (Val, error) {
+func evalAll(args []*Expr, scope Scope, env Env) ([]Val, error) {
 	vals := make([]Val, len(args))
 	for i, arg := range args {
 		v, err := arg.Eval(scope, env)
 		if err != nil {
-			return NullVal(), err
+			return nil, err
 		}
 		vals[i] = v
+	}
+	return vals, nil
+}
+
+func callFunction(name string, vals []Val, env Env) (Val, error) {
+	if fn, ok := env.Functions[name]; ok {
+		return fn(vals)
 	}
 
 	switch name {
@@ -1057,25 +1427,12 @@ func callFunction(name string, args []*Expr, scope Scope, env Env) (Val, error) 
 			return translateArgs(env, vals[0], vals[1:])
 		}
 
-	case "__":
+	case "__", "trans":
 		if len(vals) == 1 {
 			return translate(env, vals[0])
 		}
 		if len(vals) == 2 && vals[1].Kind == KindArray {
 			return translateArgs(env, vals[0], arrayValues(vals[1]))
-		}
-
-	case "date":
-		if len(vals) == 1 {
-			format, err := vals[0].ToPHPString()
-			if err != nil {
-				return NullVal(), err
-			}
-			out, err := env.Now.Format(format)
-			if err != nil {
-				return NullVal(), err
-			}
-			return StrVal(out), nil
 		}
 
 	case "preg_replace":
@@ -1101,6 +1458,9 @@ func callFunction(name string, args []*Expr, scope Scope, env Env) (Val, error) 
 		}
 	}
 
+	if b, ok := builtins[strings.ToLower(name)]; ok && len(vals) >= b.min {
+		return b.fn(vals, env)
+	}
 	return NullVal(), NewError(fmt.Sprintf("Call to undefined function %s() with %d argument(s)", name, len(vals)))
 }
 
@@ -1176,74 +1536,210 @@ func phpReplacement(rep string) string {
 	return out.String()
 }
 
-func callStatic(class, method string, args []*Expr, scope Scope, env Env) (Val, error) {
-	if class != "Carbon\\Carbon" && class != "Carbon" {
-		return NullVal(), NewError(fmt.Sprintf("Class \"%s\" not found", class))
+func callStatic(class, method string, vals []Val, env Env) (Val, error) {
+	short := class[strings.LastIndex(class, "\\")+1:]
+	for _, key := range []string{class + "::" + method, short + "::" + method} {
+		if fn, ok := env.Statics[key]; ok {
+			return fn(vals)
+		}
 	}
-	vals := make([]Val, len(args))
-	for i, arg := range args {
-		v, err := arg.Eval(scope, env)
-		if err != nil {
-			return NullVal(), err
-		}
-		vals[i] = v
-	}
-
-	switch method {
-	case "now":
-		if len(vals) == 0 {
-			return DateVal(env.Now), nil
-		}
-	case "parse":
-		if len(vals) == 1 {
-			text, err := vals[0].ToPHPString()
-			if err != nil {
-				return NullVal(), err
-			}
-			d, err := ParseDate(text)
-			if err != nil {
-				return NullVal(), err
-			}
-			return DateVal(d), nil
-		}
+	if b, ok := builtinStatics[short+"::"+method]; ok && len(vals) >= b.min {
+		return b.fn(vals, env)
 	}
 	return NullVal(), NewError(fmt.Sprintf("Call to undefined method %s::%s()", class, method))
 }
 
-func callMethod(target *Expr, method string, args []*Expr, scope Scope, env Env) (Val, error) {
-	tv, err := target.Eval(scope, env)
+// property reads $base->name. found reports whether it exists, ok whether base
+// is something that has properties at all.
+func property(base Val, name string) (v Val, found, ok bool) {
+	switch base.Kind {
+	case KindObject:
+		v, found = base.Obj.Property(name)
+		return v, found, true
+	case KindArray:
+		// Data given as a map or struct is read like an object.
+		v, found = base.Get(KeyFromName(name))
+		return v, found, true
+	case KindDate:
+		if name == "timestamp" {
+			return IntVal(base.Date.Time.Unix()), true, true
+		}
+	}
+	return NullVal(), false, false
+}
+
+func typeName(v Val) string {
+	return [...]string{"null", "bool", "int", "float", "string", "array", "object", "object"}[v.Kind]
+}
+
+func callMethod(e *Expr, scope Scope, env Env) (Val, error) {
+	tv, err := e.Left.Eval(scope, env)
 	if err != nil {
 		return NullVal(), err
 	}
-	if tv.Kind != KindDate {
-		return NullVal(), NewError(fmt.Sprintf("Call to a member function %s() on a non-object", method))
+	if tv.IsNull() && e.NullSafe {
+		return NullVal(), nil
 	}
-	vals := make([]Val, len(args))
-	for i, arg := range args {
-		v, err := arg.Eval(scope, env)
-		if err != nil {
-			return NullVal(), err
+	method := e.Method
+	vals, err := evalAll(e.Args, scope, env)
+	if err != nil {
+		return NullVal(), err
+	}
+	switch tv.Kind {
+	case KindObject:
+		if m, ok := tv.Obj.(Methods); ok {
+			return m.Call(method, vals)
 		}
-		vals[i] = v
+		return NullVal(), NewError(fmt.Sprintf("Call to undefined method %s()", method))
+	case KindArray:
+		return arrayMethod(tv, method, vals)
+	case KindDate:
+	default:
+		return NullVal(), NewError(fmt.Sprintf("Call to a member function %s() on %s", method, typeName(tv)))
 	}
 
+	format := func(layout string) (Val, error) {
+		out, err := tv.Date.Format(layout)
+		return StrVal(out), err
+	}
 	switch method {
 	case "format":
 		if len(vals) == 1 {
-			format, err := vals[0].ToPHPString()
+			layout, err := vals[0].ToPHPString()
 			if err != nil {
 				return NullVal(), err
 			}
-			out, err := tv.Date.Format(format)
-			if err != nil {
-				return NullVal(), err
-			}
-			return StrVal(out), nil
+			return format(layout)
 		}
+	case "toDateString":
+		return format("Y-m-d")
+	case "toDateTimeString":
+		return format("Y-m-d H:i:s")
+	case "isPast":
+		return BoolVal(tv.Date.Time.Before(env.Now.Time)), nil
+	case "isFuture":
+		return BoolVal(tv.Date.Time.After(env.Now.Time)), nil
 	case "diffInDays":
 		if len(vals) == 2 && vals[0].Kind == KindDate && vals[1].IsTruthy() {
 			return IntVal(tv.Date.WholeDaysBetween(vals[0].Date)), nil
 		}
 	}
 	return NullVal(), NewError(fmt.Sprintf("Call to undefined method Carbon\\Carbon::%s()", method))
+}
+
+// numericValue reads v as a PHP number when it is one.
+func numericValue(v Val) (Val, bool) {
+	switch v.Kind {
+	case KindNull:
+		return IntVal(0), true
+	case KindBool:
+		return IntVal(ToPHPInt(v)), true
+	case KindInt, KindFloat:
+		return v, true
+	case KindStr:
+		text := strings.TrimSpace(v.Str)
+		if n, err := strconv.ParseInt(text, 10, 64); err == nil {
+			return IntVal(n), true
+		}
+		if f, err := strconv.ParseFloat(text, 64); err == nil && !strings.ContainsAny(text, "xXnNiI_") {
+			return FloatVal(f), true
+		}
+	}
+	return NullVal(), false
+}
+
+func toNumber(v Val) (Val, error) {
+	if n, ok := numericValue(v); ok {
+		return n, nil
+	}
+	return NullVal(), NewError("Unsupported operand types: " + typeName(v) + " is not a number")
+}
+
+func arithmetic(op string, left, right Val) (Val, error) {
+	l, err := toNumber(left)
+	if err != nil {
+		return NullVal(), err
+	}
+	r, err := toNumber(right)
+	if err != nil {
+		return NullVal(), err
+	}
+	switch op {
+	case "|":
+		return IntVal(ToPHPInt(l) | ToPHPInt(r)), nil
+	case "&":
+		return IntVal(ToPHPInt(l) & ToPHPInt(r)), nil
+	}
+	if op == "%" {
+		if ToPHPInt(r) == 0 {
+			return NullVal(), NewError("Modulo by zero")
+		}
+		return IntVal(ToPHPInt(l) % ToPHPInt(r)), nil
+	}
+	lf, _ := l.asFloat64()
+	rf, _ := r.asFloat64()
+	ints := l.Kind == KindInt && r.Kind == KindInt
+	switch op {
+	case "+":
+		if ints {
+			return IntVal(l.Int + r.Int), nil
+		}
+		return FloatVal(lf + rf), nil
+	case "-":
+		if ints {
+			return IntVal(l.Int - r.Int), nil
+		}
+		return FloatVal(lf - rf), nil
+	case "*":
+		if ints {
+			return IntVal(l.Int * r.Int), nil
+		}
+		return FloatVal(lf * rf), nil
+	case "/":
+		if rf == 0 {
+			return NullVal(), NewError("Division by zero")
+		}
+		if ints && l.Int%r.Int == 0 {
+			return IntVal(l.Int / r.Int), nil
+		}
+		return FloatVal(lf / rf), nil
+	}
+	return NullVal(), NewError("Unsupported operator " + op)
+}
+
+// compareValues orders two values like PHP <=>.
+func compareValues(a, b Val) int {
+	if a.Kind == KindDate && b.Kind == KindDate {
+		return a.Date.Time.Compare(b.Date.Time)
+	}
+	if a.Kind == KindBool || b.Kind == KindBool || a.Kind == KindNull || b.Kind == KindNull {
+		if a.Kind == KindStr || b.Kind == KindStr {
+			if a.Kind == KindNull || b.Kind == KindNull {
+				as, _ := a.ToPHPString()
+				bs, _ := b.ToPHPString()
+				return strings.Compare(as, bs)
+			}
+		}
+		return cmp.Compare(boolInt(a.IsTruthy()), boolInt(b.IsTruthy()))
+	}
+	an, aok := numericValue(a)
+	bn, bok := numericValue(b)
+	if aok && bok {
+		af, _ := an.asFloat64()
+		bf, _ := bn.asFloat64()
+		return cmp.Compare(af, bf)
+	}
+	if a.Kind == KindArray && b.Kind == KindArray {
+		return cmp.Compare(len(a.Array), len(b.Array))
+	}
+	as, _ := a.ToPHPString()
+	bs, _ := b.ToPHPString()
+	return strings.Compare(as, bs)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

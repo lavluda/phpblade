@@ -9,6 +9,7 @@ import "strings"
 // Messages match the PHP exception texts where PHP has one.
 type BladeError struct {
 	Message string
+	Err     error // the cause, when a view failed while rendering
 }
 
 func NewError(message string) *BladeError {
@@ -17,6 +18,12 @@ func NewError(message string) *BladeError {
 
 func (e *BladeError) Error() string {
 	return e.Message
+}
+
+// Unwrap gives errors.Is and errors.As the cause, such as an error returned by
+// a function of Env.
+func (e *BladeError) Unwrap() error {
+	return e.Err
 }
 
 // Escape implements PHP e(): htmlspecialchars($value, ENT_QUOTES, 'UTF-8').

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Kind identifies the PHP runtime type stored inside Val.
@@ -22,6 +23,7 @@ const (
 	KindStr
 	KindArray
 	KindDate
+	KindObject
 )
 
 // Key is a PHP array key: either an integer or a string.
@@ -193,15 +195,38 @@ func (d Date) Format(format string) (string, error) {
 			fmt.Fprintf(&out, "%02d", local.Second())
 		case 'U':
 			out.WriteString(strconv.FormatInt(d.Time.Unix(), 10))
+		case 'D':
+			out.WriteString(local.Weekday().String()[:3])
+		case 'l':
+			out.WriteString(local.Weekday().String())
+		case 'N':
+			out.WriteString(strconv.Itoa((int(local.Weekday())+6)%7 + 1))
+		case 'w':
+			out.WriteString(strconv.Itoa(int(local.Weekday())))
+		case 'M':
+			out.WriteString(local.Month().String()[:3])
+		case 'F':
+			out.WriteString(local.Month().String())
+		case 'a':
+			out.WriteString(local.Format("pm"))
+		case 'A':
+			out.WriteString(local.Format("PM"))
+		case 'g':
+			out.WriteString(local.Format("3"))
+		case 'h':
+			out.WriteString(local.Format("03"))
+		case 't':
+			out.WriteString(strconv.Itoa(time.Date(local.Year(), local.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()))
 		case '\\':
 			if i+1 < len(runes) {
 				i++
 				out.WriteRune(runes[i])
 			}
-		case '-', '/', ':', ' ', '.', ',', '_':
-			out.WriteRune(ch)
 		default:
-			return "", NewError(fmt.Sprintf("date(): the format character '%c' is not supported", ch))
+			if unicode.IsLetter(ch) {
+				return "", NewError(fmt.Sprintf("date(): the format character '%c' is not supported", ch))
+			}
+			out.WriteRune(ch)
 		}
 	}
 	return out.String(), nil
@@ -323,7 +348,23 @@ type Val struct {
 	Str   string
 	Array []Entry
 	Date  Date
+	Obj   Object // set for KindObject
+	Safe  bool   // a string that is already HTML: {{ }} prints it as it is
 }
+
+// HTMLVal returns a string that {{ }} prints without escaping, like Laravel's
+// HtmlString.
+func HTMLVal(s string) Val { return Val{Kind: KindStr, Str: s, Safe: true} }
+
+// ObjectVal returns a value with properties and methods.
+func ObjectVal(o Object) Val {
+	if o == nil {
+		return NullVal()
+	}
+	return Val{Kind: KindObject, Obj: o}
+}
+
+func timeFromUnix(seconds int64) time.Time { return time.Unix(seconds, 0).UTC() }
 
 func NullVal() Val           { return Val{Kind: KindNull} }
 func BoolVal(b bool) Val     { return Val{Kind: KindBool, Bool: b} }
@@ -341,6 +382,18 @@ func ValFromAny(v any) Val {
 	switch x := v.(type) {
 	case Val:
 		return x
+	case Object:
+		return ObjectVal(x)
+	case Date:
+		return DateVal(x)
+	case []Val:
+		return list(x)
+	case []Entry:
+		return ArrayVal(x)
+	case map[string]Val:
+		return valFromMap(x)
+	case Scope:
+		return valFromMap(x)
 	case bool:
 		return BoolVal(x)
 	case int:
@@ -408,6 +461,19 @@ func ValFromAny(v any) Val {
 		}
 		return ValFromAny(decoded)
 	}
+}
+
+func valFromMap(m map[string]Val) Val {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	items := make([]Entry, len(keys))
+	for i, k := range keys {
+		items[i] = Entry{Key: KeyFromName(k), Val: m[k]}
+	}
+	return ArrayVal(items)
 }
 
 func numberFromFloat(f float64) Val {
@@ -478,7 +544,7 @@ func (v Val) IsTruthy() bool {
 		return v.Str != "" && v.Str != "0"
 	case KindArray:
 		return len(v.Array) > 0
-	case KindDate:
+	case KindDate, KindObject:
 		return true
 	default:
 		return false
@@ -509,6 +575,11 @@ func (v Val) ToPHPString() (string, error) {
 			return "", nil
 		}
 		return s, nil
+	case KindObject:
+		if s, ok := v.Obj.(fmt.Stringer); ok {
+			return s.String(), nil
+		}
+		return "", NewError("Object could not be converted to string")
 	default:
 		return "", nil
 	}
