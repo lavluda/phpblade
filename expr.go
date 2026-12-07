@@ -992,6 +992,46 @@ func leadingInt(text string) int64 {
 	return n
 }
 
+func translate(env Env, message Val) (Val, error) {
+	msg, err := message.ToPHPString()
+	if err != nil {
+		return NullVal(), err
+	}
+	if env.Translate == nil {
+		return StrVal(msg), nil
+	}
+	return StrVal(env.Translate.Translate(msg)), nil
+}
+
+func translateArgs(env Env, message Val, args []Val) (Val, error) {
+	msg, err := message.ToPHPString()
+	if err != nil {
+		return NullVal(), err
+	}
+	formatArgs := make([]any, len(args))
+	for i, arg := range args {
+		if formatArgs[i], err = formatArg(arg); err != nil {
+			return NullVal(), err
+		}
+	}
+	if env.Translate == nil {
+		return StrVal(fmt.Sprintf(msg, formatArgs...)), nil
+	}
+	res, err := env.Translate.TranslateArgs(msg, formatArgs...)
+	if err != nil {
+		return NullVal(), NewError(err.Error())
+	}
+	return StrVal(res), nil
+}
+
+func arrayValues(array Val) []Val {
+	values := make([]Val, len(array.Array))
+	for i, entry := range array.Array {
+		values[i] = entry.Val
+	}
+	return values
+}
+
 func callFunction(name string, args []*Expr, scope Scope, env Env) (Val, error) {
 	vals := make([]Val, len(args))
 	for i, arg := range args {
@@ -1003,38 +1043,26 @@ func callFunction(name string, args []*Expr, scope Scope, env Env) (Val, error) 
 	}
 
 	switch name {
-	case "_i", "__":
+	case "_i":
+		// As in PHP's gettext helper: a null second argument means no
+		// formatting, an array holds the format arguments, and otherwise
+		// every argument after the message is one.
+		switch {
+		case len(vals) == 0:
+		case len(vals) == 1 || vals[1].Kind == KindNull:
+			return translate(env, vals[0])
+		case vals[1].Kind == KindArray:
+			return translateArgs(env, vals[0], arrayValues(vals[1]))
+		default:
+			return translateArgs(env, vals[0], vals[1:])
+		}
+
+	case "__":
 		if len(vals) == 1 {
-			msg, err := vals[0].ToPHPString()
-			if err != nil {
-				return NullVal(), err
-			}
-			if env.Translate == nil {
-				return StrVal(msg), nil
-			}
-			return StrVal(env.Translate.Translate(msg)), nil
+			return translate(env, vals[0])
 		}
 		if len(vals) == 2 && vals[1].Kind == KindArray {
-			msg, err := vals[0].ToPHPString()
-			if err != nil {
-				return NullVal(), err
-			}
-			fmtArgs := make([]any, len(vals[1].Array))
-			for i, entry := range vals[1].Array {
-				a, err := formatArg(entry.Val)
-				if err != nil {
-					return NullVal(), err
-				}
-				fmtArgs[i] = a
-			}
-			if env.Translate == nil {
-				return StrVal(fmt.Sprintf(msg, fmtArgs...)), nil
-			}
-			res, err := env.Translate.TranslateArgs(msg, fmtArgs...)
-			if err != nil {
-				return NullVal(), NewError(err.Error())
-			}
-			return StrVal(res), nil
+			return translateArgs(env, vals[0], arrayValues(vals[1]))
 		}
 
 	case "date":

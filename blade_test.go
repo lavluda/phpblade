@@ -104,3 +104,17 @@ func TestRejectsUnsupportedDirectiveAndUndefinedVariable(t *testing.T) {
 		t.Fatalf("expected missing view error, got %v", err)
 	}
 }
+
+func TestTranslationArguments(t *testing.T) {
+	r := newRenderer(blade.MapViews{
+		"args": `{{ _i('%s has %s', $name, $pet) }}|{{ _i('%s has %s', [$name, $pet]) }}|` +
+			`{{ _i('Hi %s', $name) }}|{{ _i('%d beds', 3) }}|{{ _i('100%', null) }}|{{ __('Hi %s', [$name]) }}`,
+	})
+	out, err := r.Render("args", blade.Scope{"name": blade.StrVal("Nia"), "pet": blade.StrVal("a newt")})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if want := "Nia has a newt|Nia has a newt|Hi Nia|3 beds|100%|Hi Nia"; out != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+}

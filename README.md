@@ -19,7 +19,8 @@ Import it as `blade "github.com/lavluda/phpblade"`.
 - `@if` / `@elseif` / `@else` / `@endif`, `@foreach` / `@endforeach`
 - PHP expressions: variables, array access and literals, string concatenation, `??`,
   ternary and `?:`, `&&`, `||`, `!`, equality, casts, `isset`, `empty`
-- `_i()` and `__()` through a `Translator` you provide, `date()`, `preg_replace()`,
+- `_i()` (format arguments as an array or one by one) and `__()` through a
+  `Translator` you provide, `date()`, `preg_replace()`,
   and a few `Carbon` calls (`now`, `parse`, `format`, `diffInDays`)
 
 ## Not supported
