@@ -876,7 +876,30 @@ func init() {
 			return StrVal(out), err
 		}},
 		"htmlspecialchars": onString(Escape),
-		"time":             {0, func(_ []Val, env Env) (Val, error) { return IntVal(env.Now.Time.Unix()), nil }},
+		"addslashes":       onString(strings.NewReplacer(`\`, `\\`, `'`, `\'`, `"`, `\"`, "\x00", `\0`).Replace),
+		"basename": {1, func(args []Val, _ Env) (Val, error) {
+			s, err := stringArgs(args, 2)
+			if err != nil {
+				return NullVal(), err
+			}
+			base := strings.TrimRight(s[0], "/")
+			base = base[strings.LastIndexByte(base, '/')+1:]
+			if s[1] != base {
+				base = strings.TrimSuffix(base, s[1])
+			}
+			return StrVal(base), nil
+		}},
+		"function_exists": {1, func(args []Val, env Env) (Val, error) {
+			name, err := args[0].ToPHPString()
+			if err != nil {
+				return NullVal(), err
+			}
+			_, registered := env.Functions[name]
+			lower := strings.ToLower(name)
+			_, builtIn := builtins[lower]
+			return BoolVal(registered || builtIn || slices.Contains([]string{"_i", "__", "trans", "preg_replace"}, lower)), nil
+		}},
+		"time": {0, func(_ []Val, env Env) (Val, error) { return IntVal(env.Now.Time.Unix()), nil }},
 		"strtotime": {1, func(args []Val, env Env) (Val, error) {
 			text, err := args[0].ToPHPString()
 			if err != nil {
@@ -924,18 +947,8 @@ func init() {
 
 // builtinStatics are keyed by the class name without its namespace.
 var builtinStatics = map[string]builtin{
-	"Carbon::now": {0, func(_ []Val, env Env) (Val, error) { return DateVal(env.Now), nil }},
-	"Carbon::parse": {1, func(args []Val, _ Env) (Val, error) {
-		text, err := args[0].ToPHPString()
-		if err != nil {
-			return NullVal(), err
-		}
-		d, err := ParseDate(text)
-		if err != nil {
-			return NullVal(), err
-		}
-		return DateVal(d), nil
-	}},
+	"Carbon::now":   {0, func(_ []Val, env Env) (Val, error) { return DateVal(env.Now), nil }},
+	"Carbon::parse": {0, parseCarbon},
 	"View::hasSection": {1, func(args []Val, env Env) (Val, error) {
 		name, err := args[0].ToPHPString()
 		return BoolVal(env.state != nil && env.state.has(name)), err

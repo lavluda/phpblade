@@ -27,6 +27,7 @@ const (
 	NodeClass
 	NodeBreak
 	NodeContinue
+	NodeOnce
 )
 
 // SectionMode says what ending a section does to content it already has.
@@ -48,6 +49,14 @@ type IfBranch struct {
 type Statement struct {
 	Echo bool
 	Expr *Expr
+	Use  string // class imported by a `use` statement, which has no Expr
+	As   string // the name it is imported as
+}
+
+// Binding is one variable of `@foreach($rows as [$a, 'key' => $b])`.
+type Binding struct {
+	Key Key
+	Var string
 }
 
 // Attribute is one attribute of a component tag.
@@ -59,31 +68,34 @@ type Attribute struct {
 
 // Node is one element in a compiled Blade template.
 type Node struct {
-	Kind       NodeKind
-	Text       string
-	Expression *Expr
-	Raw        bool
-	Branches   []IfBranch
-	Otherwise  []Node // @else of @if, @empty of @forelse
-	HasElse    bool
-	Iterable   *Expr
-	KeyVar     string
-	HasKeyVar  bool
-	ValueVar   string
-	Body       []Node
-	View       string // literal view name without its namespace
-	ViewExpr   *Expr  // set when the view name is computed
-	Data       *Expr
-	Name       string // literal section, stack, directive, variable or component name
-	NameExpr   *Expr  // set when a section or stack name is computed
-	Show       bool
-	Mode       SectionMode
-	Prepend    bool    // @prepend
-	IfExists   bool    // @includeIf
-	Args       []*Expr // arguments of a custom directive; init part of @for
-	Step       []*Expr // step part of @for
-	Statements []Statement
-	Attributes []Attribute
+	Kind        NodeKind
+	Text        string
+	Expression  *Expr
+	Raw         bool
+	Branches    []IfBranch
+	Otherwise   []Node // @else of @if, @empty of @forelse
+	HasElse     bool
+	Iterable    *Expr
+	KeyVar      string
+	HasKeyVar   bool
+	ValueVar    string
+	Body        []Node
+	View        string // literal view name without its namespace
+	ViewExpr    *Expr  // set when the view name is computed
+	Data        *Expr
+	Name        string // literal section, stack, directive, variable or component name
+	NameExpr    *Expr  // set when a section or stack name is computed
+	Show        bool
+	Mode        SectionMode
+	Prepend     bool  // @prepend, @prependOnce
+	Once        bool  // @pushOnce, @prependOnce
+	ID          *Expr // the id of @once and @pushOnce; nil means this place
+	Destructure []Binding
+	IfExists    bool    // @includeIf
+	Args        []*Expr // arguments of a custom directive; init part of @for
+	Step        []*Expr // step part of @for
+	Statements  []Statement
+	Attributes  []Attribute
 }
 
 // Template is a compiled Blade view.
@@ -96,6 +108,8 @@ type Template struct {
 	// and are printed as text, as Blade does. A program can use it to spot a
 	// custom directive that it did not register.
 	Literal []string
+	// Imports holds the `use` statements of the view: name to class.
+	Imports map[string]string
 }
 
 // Options tells the compiler about custom directives.
@@ -106,7 +120,7 @@ type Options struct {
 
 // Blade directives that this package knows of but does not implement.
 var unsupportedDirectives = []string{
-	"while", "endwhile", "switch", "case", "default", "endswitch", "once", "endonce", "auth", "endauth", "guest",
+	"while", "endwhile", "switch", "case", "default", "endswitch", "auth", "endauth", "guest",
 	"endguest", "can", "endcan", "cannot", "endcannot", "env", "endenv", "production", "endproduction", "includefirst",
 	"each", "component", "endcomponent", "slot", "endslot", "endlang", "style", "error", "enderror", "props", "aware",
 	"livewire", "vite", "dd", "dump", "use", "elseunless",
@@ -308,14 +322,31 @@ func (c *compiler) phpTag(nodes *[]Node) error {
 	if echo {
 		code = "echo " + code
 	}
+	if err := c.statements(nodes, code); err != nil {
+		return err
+	}
+	c.position += consumed
+	c.swallowLineBreak()
+	return nil
+}
+
+// statements compiles the PHP of @php and <?php ?>.
+func (c *compiler) statements(nodes *[]Node, code string) error {
 	statements, err := ParseStatements(code)
 	if err != nil {
 		return err
 	}
+	for _, s := range statements {
+		if s.Use == "" {
+			continue
+		}
+		if c.template.Imports == nil {
+			c.template.Imports = map[string]string{}
+		}
+		c.template.Imports[s.As] = s.Use
+	}
 	c.flush(nodes)
 	*nodes = append(*nodes, Node{Kind: NodeStatements, Statements: statements})
-	c.position += consumed
-	c.swallowLineBreak()
 	return nil
 }
 
@@ -495,13 +526,13 @@ var (
 	conditionEnds = []string{"endif", "endunless", "endisset", "endempty"}
 	blockClosers  = []string{
 		"else", "elseif", "endforeach", "endforelse", "endfor", "endsection", "stop", "show", "overwrite", "append",
-		"endpush", "endprepend",
+		"endpush", "endprepend", "endonce", "endpushonce", "endprependonce",
 	}
 	knownDirectives = slices.Concat(conditionEnds, blockClosers, []string{
 		"extends", "section", "yield", "parent", "hassection", "sectionmissing", "if", "unless", "isset", "empty",
 		"foreach", "forelse", "for", "break", "continue", "include", "includeif", "includewhen", "includeunless",
 		"push", "prepend", "stack", "php", "endphp", "verbatim", "endverbatim", "csrf", "method", "lang", "json",
-		"class", "checked", "selected", "disabled", "readonly", "required", "inject",
+		"class", "checked", "selected", "disabled", "readonly", "required", "inject", "once", "pushonce", "prependonce",
 	})
 )
 
@@ -556,11 +587,23 @@ func (c *compiler) statement(nodes *[]Node, name, lower, args string, hasArgs bo
 			c.position += end + len("@endphp")
 		}
 		c.swallowLineBreak()
-		statements, err := ParseStatements(code)
+		return c.statements(nodes, code)
+	case "once":
+		node := Node{Kind: NodeOnce}
+		if hasArgs {
+			id, err := Parse(args)
+			if err != nil {
+				return err
+			}
+			node.ID = id
+		}
+		c.flush(nodes)
+		body, _, err := c.until("@once", "endonce")
 		if err != nil {
 			return err
 		}
-		add(Node{Kind: NodeStatements, Statements: statements})
+		node.Body = body
+		add(node)
 		return nil
 	case "endphp", "endverbatim":
 		return NewError(fmt.Sprintf("Unexpected @%s", name))
@@ -676,6 +719,17 @@ func (c *compiler) statement(nodes *[]Node, name, lower, args string, hasArgs bo
 		}
 		add(node)
 
+	case "pushonce", "prependonce":
+		node := Node{Kind: NodePush, Once: true, Prepend: lower == "prependonce", ID: optional(1)}
+		named(&node)
+		c.flush(nodes)
+		body, _, err := c.until("@"+name, "end"+lower)
+		if err != nil {
+			return err
+		}
+		node.Body = body
+		add(node)
+
 	case "include", "includeif", "includewhen", "includeunless":
 		var cond *Expr
 		if lower == "includewhen" || lower == "includeunless" {
@@ -761,11 +815,14 @@ func (c *compiler) conditional(cond *Expr, what string) (Node, error) {
 }
 
 func (c *compiler) loop(nodes *[]Node, kind, args string) error {
-	iterable, keyVar, hasKeyVar, valVar, err := ParseForeach(args)
+	iterable, keyVar, hasKeyVar, valVar, bindings, err := parseForeach(args)
 	if err != nil {
 		return err
 	}
-	node := Node{Kind: NodeForeach, Iterable: iterable, KeyVar: keyVar, HasKeyVar: hasKeyVar, ValueVar: valVar}
+	node := Node{
+		Kind: NodeForeach, Iterable: iterable, KeyVar: keyVar, HasKeyVar: hasKeyVar, ValueVar: valVar,
+		Destructure: bindings,
+	}
 	c.flush(nodes)
 	if kind == "foreach" {
 		if node.Body, _, err = c.until("@foreach", "endforeach"); err != nil {
@@ -918,9 +975,11 @@ func (c *compiler) component(nodes *[]Node) error {
 }
 
 // ParseStatements parses the PHP of @php and <?php ?>: expressions,
-// assignments and echo, separated by semicolons.
+// assignments, echo and use, separated by semicolons. A helper declared as
+// `if (! function_exists('f')) { function f() {...} }` is left out: the program
+// provides f.
 func ParseStatements(source string) ([]Statement, error) {
-	tokens, err := lex(source)
+	tokens, err := lex(dropGuardedFunctions(source))
 	if err != nil {
 		return nil, err
 	}
@@ -928,6 +987,15 @@ func ParseStatements(source string) ([]Statement, error) {
 	var statements []Statement
 	for p.pos < len(p.tokens) {
 		if p.eatOp(";") {
+			continue
+		}
+		if tok, _ := p.peek(); tok.kind == tokIdent && strings.EqualFold(tok.str, "use") {
+			p.pos++
+			imports, err := p.imports()
+			if err != nil {
+				return nil, err
+			}
+			statements = append(statements, imports...)
 			continue
 		}
 		echo := false
@@ -946,10 +1014,39 @@ func ParseStatements(source string) ([]Statement, error) {
 			}
 		}
 		if p.pos < len(p.tokens) && !p.eatOp(";") {
-			return nil, p.err("only expressions, assignments and echo are supported")
+			return nil, p.err("only expressions, assignments, echo and use are supported")
 		}
 	}
 	return statements, nil
+}
+
+// imports parses what follows `use`: `A\B [as C], D\E;`.
+func (p *parser) imports() ([]Statement, error) {
+	var out []Statement
+	for {
+		class, err := p.next()
+		if err != nil || class.kind != tokIdent {
+			return nil, p.err("`use` needs a class name")
+		}
+		full := strings.TrimLeft(class.str, "\\")
+		alias := full[strings.LastIndex(full, "\\")+1:]
+		if tok, ok := p.peek(); ok && tok.kind == tokIdent && strings.EqualFold(tok.str, "as") {
+			p.pos++
+			name, err := p.next()
+			if err != nil || name.kind != tokIdent {
+				return nil, p.err("`as` needs a name")
+			}
+			alias = name.str
+		}
+		out = append(out, Statement{Use: full, As: alias})
+		if p.eatOp(",") {
+			continue
+		}
+		if p.pos < len(p.tokens) && !p.eatOp(";") {
+			return nil, p.err("only classes can be imported")
+		}
+		return out, nil
+	}
 }
 
 // parseList parses comma separated directive arguments.

@@ -34,6 +34,8 @@ type renderState struct {
 	pushes   map[string][]string
 	prepends map[string][]string
 	depth    int
+	once     map[string]bool // ids given to @once and @pushOnce
+	onceAt   map[*Node]bool  // the places of those without an id
 }
 
 func (s *renderState) has(section string) bool {
@@ -85,6 +87,8 @@ func (r *Renderer) Render(view string, data Scope) (string, error) {
 		sections: map[string]string{},
 		pushes:   map[string][]string{},
 		prepends: map[string][]string{},
+		once:     map[string]bool{},
+		onceAt:   map[*Node]bool{},
 	}
 	scope := make(Scope, len(r.env.Shared)+len(data))
 	maps.Copy(scope, r.env.Shared)
@@ -147,7 +151,12 @@ func (r *run) view(name string, scope Scope) (string, error) {
 		return "", NewError(fmt.Sprintf("Views are nested too deeply (View: %s)", name))
 	}
 	r.state.depth++
-	defer func() { r.state.depth-- }()
+	imports := r.env.imports
+	r.env.imports = tpl.Imports
+	defer func() {
+		r.state.depth--
+		r.env.imports = imports
+	}()
 
 	var out strings.Builder
 	if err := r.nodes(tpl.Nodes, scope, &out); err != nil {
@@ -219,6 +228,22 @@ func (r *run) merge(scope Scope, data *Expr) error {
 		scope[entry.Key.String()] = entry.Val
 	}
 	return nil
+}
+
+// first reports whether a @once block has not run yet, and marks it as run.
+func (r *run) first(node *Node, scope Scope) (bool, error) {
+	if node.ID == nil {
+		seen := r.state.onceAt[node]
+		r.state.onceAt[node] = true
+		return !seen, nil
+	}
+	id, err := r.text(node.ID, scope)
+	if err != nil {
+		return false, err
+	}
+	seen := r.state.once[id]
+	r.state.once[id] = true
+	return !seen, nil
 }
 
 // name returns the literal or computed name of a section or stack.
@@ -318,6 +343,9 @@ func (r *run) node(node *Node, scope Scope, out *strings.Builder) error {
 
 	case NodeStatements:
 		for _, statement := range node.Statements {
+			if statement.Expr == nil { // use
+				continue
+			}
 			if statement.Echo {
 				text, err := r.text(statement.Expr, scope)
 				if err != nil {
@@ -395,7 +423,19 @@ func (r *run) node(node *Node, scope Scope, out *strings.Builder) error {
 			out.WriteString(text)
 		}
 
+	case NodeOnce:
+		run, err := r.first(node, scope)
+		if err != nil || !run {
+			return err
+		}
+		return r.nodes(node.Body, scope, out)
+
 	case NodePush:
+		if node.Once {
+			if run, err := r.first(node, scope); err != nil || !run {
+				return err
+			}
+		}
 		name, err := r.name(node, scope)
 		if err != nil {
 			return err
@@ -527,12 +567,36 @@ func (r *run) foreach(node *Node, scope Scope, out *strings.Builder) error {
 		if node.HasKeyVar {
 			scope[node.KeyVar] = keyToVal(entry.Key)
 		}
-		scope[node.ValueVar] = entry.Val
+		if node.Destructure == nil {
+			scope[node.ValueVar] = entry.Val
+		} else if err := destructure(scope, node.Destructure, entry.Val); err != nil {
+			return err
+		}
 		if err := r.nodes(node.Body, scope, out); errors.Is(err, errBreak) {
 			break
 		} else if err != nil && !errors.Is(err, errContinue) {
 			return err
 		}
+	}
+	return nil
+}
+
+func destructure(scope Scope, bindings []Binding, value Val) error {
+	for _, b := range bindings {
+		var item Val
+		var ok bool
+		switch value.Kind {
+		case KindArray:
+			item, ok = value.Get(b.Key)
+		case KindObject:
+			item, ok = value.Obj.Property(b.Key.String())
+		default:
+			return NewError("Cannot destructure a value of type " + typeName(value))
+		}
+		if !ok {
+			return NewError("Undefined array key " + quoteKey(b.Key))
+		}
+		scope[b.Var] = item
 	}
 	return nil
 }

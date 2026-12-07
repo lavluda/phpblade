@@ -17,19 +17,23 @@ Import it as `blade "github.com/lavluda/phpblade"`.
 - `{{ }}` (escaped like PHP `e()`), `{!! !!}`, `{{-- --}}`, `@{{ }}`, `@@`, `@verbatim`
 - Layouts: `@extends`, `@section` (block or `@section('name', $value)`), `@endsection`,
   `@stop`, `@show`, `@overwrite`, `@append`, `@parent`, `@yield` (with a default),
-  `@hasSection`, `@sectionMissing`, `@push`, `@prepend`, `@stack`
+  `@hasSection`, `@sectionMissing`, `@push`, `@prepend`, `@pushOnce`, `@prependOnce`,
+  `@once`, `@stack`
 - `@include`, `@includeIf`, `@includeWhen`, `@includeUnless`, anonymous components
   (`<x-name />`, attributes and the default `$slot`; the view is `components.name`)
-- `@if`, `@unless`, `@isset`, `@empty`, `@foreach`, `@forelse`, `@for`, `$loop`,
-  `@break`, `@continue`
+- `@if`, `@unless`, `@isset`, `@empty`, `@foreach`, `@forelse` (also
+  `as [$a, $b]`), `@for`, `$loop`, `@break`, `@continue`
 - `@csrf`, `@method`, `@lang`, `@json`, `@class`, `@checked`, `@selected`, `@disabled`,
   `@readonly`, `@required`, `@inject`
-- `@php`, `<?php ?>` and `<?= ?>` with expressions, assignments and `echo`
+- `@php`, `<?php ?>` and `<?= ?>` with expressions, assignments, `echo` and `use`
   (no PHP control structures)
 - PHP expressions: operators, string interpolation, arrays, casts, `isset`, `empty`,
   properties and methods (`->`, `?->`), static calls
 - Common PHP string, array, number, date and JSON functions, `_i()` and `__()` through a
   `Translator` you provide, and a few `Str`, `Arr`, `Carbon` and `View` calls
+- `Carbon::parse` (a number is a Unix timestamp) and `diffForHumans()` in English,
+  through [dromara/carbon](https://github.com/dromara/carbon); it can differ from PHP
+  by a unit where February is crossed from the end of January
 
 ## Your application's functions
 
@@ -57,6 +61,10 @@ env := blade.Env{
 
 Check the number of arguments in your own functions: templates can pass any number.
 
+A view that declares its own helper, as in
+`if (! function_exists('money')) { function money() {...} }`, compiles, but that PHP is
+not run: register `money` in `Functions`.
+
 For values with properties and methods (a model, a paginator, a request) use
 `blade.ObjectVal` with your own `Object`, or a `blade.Record` built from maps. A map or
 struct passed as data can already be read with `->`. `blade.HTMLVal` marks a string that
@@ -68,7 +76,7 @@ A `Renderer` is for one request: do not share it between goroutines.
 
 ## Not supported
 
-Among others `@switch`, `@while`, `@once`, `@auth`, `@can`, `@each`, named slots and
+Among others `@switch`, `@while`, `@auth`, `@can`, `@each`, named slots and
 component classes. Compiling such a template returns an error. Like Blade, an unknown
 `@name` is printed as text (CSS has many); `Template.Literal` lists the ones followed by
 `(`, so you can notice a directive you forgot to register.

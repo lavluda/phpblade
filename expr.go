@@ -47,7 +47,16 @@ type Env struct {
 	// like Blade::withoutDoubleEncoding.
 	NoDoubleEncode bool
 
-	state *renderState
+	state   *renderState
+	imports map[string]string // `use` statements of the view being rendered
+}
+
+// className resolves a name that the view imported with `use`.
+func (env Env) className(name string) string {
+	if full, ok := env.imports[name]; ok {
+		return full
+	}
+	return name
 }
 
 // ExprKind identifies an expression AST node.
@@ -380,9 +389,25 @@ func Parse(source string) (*Expr, error) {
 
 // ParseForeach parses `$items as $item` or `$items as $key => $item`.
 func ParseForeach(source string) (iterable *Expr, keyVar string, hasKey bool, valVar string, err error) {
+	iterable, keyVar, hasKey, valVar, bindings, err := parseForeach(source)
+	if err == nil && bindings != nil {
+		err = NewError(fmt.Sprintf("Unsupported @foreach `%s`: it destructures its values", source))
+	}
+	return iterable, keyVar, hasKey, valVar, err
+}
+
+// parseForeach also accepts `[$a, $b]`, `['key' => $a]` and `list($a, $b)` as
+// the value, which it returns as bindings.
+func parseForeach(source string) (iterable *Expr, keyVar string, hasKey bool, valVar string, bindings []Binding, err error) {
+	fail := func(e error) (*Expr, string, bool, string, []Binding, error) {
+		if e == nil {
+			e = NewError(fmt.Sprintf("Unsupported @foreach `%s`", source))
+		}
+		return nil, "", false, "", nil, e
+	}
 	tokens, err := lex(source)
 	if err != nil {
-		return nil, "", false, "", err
+		return fail(err)
 	}
 	split := -1
 	for i, tok := range tokens {
@@ -392,25 +417,88 @@ func ParseForeach(source string) (iterable *Expr, keyVar string, hasKey bool, va
 		}
 	}
 	if split < 0 {
-		return nil, "", false, "", NewError(fmt.Sprintf("Unsupported @foreach `%s`", source))
+		return fail(nil)
 	}
 	p := &parser{tokens: tokens[:split], source: source}
 	iterable, err = p.expression(0)
 	if err != nil {
-		return nil, "", false, "", err
+		return fail(err)
 	}
 	if p.pos < len(p.tokens) {
-		return nil, "", false, "", p.err("unexpected tokens before `as`")
+		return fail(p.err("unexpected tokens before `as`"))
 	}
 
-	rest := tokens[split+1:]
-	if len(rest) == 1 && rest[0].kind == tokVar {
-		return iterable, "", false, rest[0].str, nil
+	p = &parser{tokens: tokens[split+1:], source: source}
+	if len(p.tokens) > 2 && p.tokens[0].kind == tokVar && p.tokens[1].kind == tokOp && p.tokens[1].str == "=>" {
+		keyVar, hasKey, p.pos = p.tokens[0].str, true, 2
 	}
-	if len(rest) == 3 && rest[0].kind == tokVar && rest[1].kind == tokOp && rest[1].str == "=>" && rest[2].kind == tokVar {
-		return iterable, rest[0].str, true, rest[2].str, nil
+	value, err := p.next()
+	if err != nil {
+		return fail(nil)
 	}
-	return nil, "", false, "", NewError(fmt.Sprintf("Unsupported @foreach `%s`", source))
+	switch {
+	case value.kind == tokVar:
+		valVar = value.str
+	case value.kind == tokOp && value.str == "[":
+		if bindings, err = p.bindings("]"); err != nil {
+			return fail(err)
+		}
+	case value.kind == tokIdent && strings.EqualFold(value.str, "list") && p.eatOp("("):
+		if bindings, err = p.bindings(")"); err != nil {
+			return fail(err)
+		}
+	default:
+		return fail(nil)
+	}
+	if p.pos < len(p.tokens) {
+		return fail(nil)
+	}
+	return iterable, keyVar, hasKey, valVar, bindings, nil
+}
+
+// bindings parses the variables of a destructuring pattern up to end.
+func (p *parser) bindings(end string) ([]Binding, error) {
+	var out []Binding
+	keyed, positional := false, false
+	for index := int64(0); ; index++ {
+		if p.eatOp(end) {
+			break
+		}
+		if p.eatOp(",") { // a skipped position
+			continue
+		}
+		tok, err := p.next()
+		if err != nil {
+			return nil, err
+		}
+		key := IntKey(index)
+		if (tok.kind == tokStr || tok.kind == tokInt) && p.eatOp("=>") {
+			if keyed = true; tok.kind == tokStr {
+				key = KeyFromName(tok.str)
+			} else {
+				key = IntKey(tok.intV)
+			}
+			if tok, err = p.next(); err != nil {
+				return nil, err
+			}
+		} else {
+			positional = true
+		}
+		if tok.kind != tokVar {
+			return nil, p.err("only variables can be destructured into")
+		}
+		out = append(out, Binding{Key: key, Var: tok.str})
+		if p.eatOp(end) {
+			break
+		}
+		if err := p.expectOp(","); err != nil {
+			return nil, err
+		}
+	}
+	if len(out) == 0 || (keyed && positional) {
+		return nil, p.err("a destructuring pattern is empty or mixes keys and positions")
+	}
+	return out, nil
 }
 
 // ParseInclude parses `@include('view')` or `@include('view', [...])`.
@@ -859,9 +947,6 @@ func (p *parser) name(name string) (*Expr, error) {
 		}
 		class := strings.TrimLeft(name, "\\")
 		if !p.eatOp("(") {
-			if strings.EqualFold(tok.str, "class") {
-				return &Expr{Kind: ExprLit, Lit: StrVal(class)}, nil
-			}
 			return &Expr{Kind: ExprConstant, Name: class + "::" + tok.str}, nil
 		}
 		args, err := p.arguments()
@@ -1192,6 +1277,17 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		return old, nil
 
 	case ExprConstant:
+		if class, name, ok := strings.Cut(e.Name, "::"); ok {
+			class = env.className(class)
+			if strings.EqualFold(name, "class") {
+				return StrVal(class), nil
+			}
+			for _, key := range []string{class + "::" + name, class[strings.LastIndex(class, "\\")+1:] + "::" + name} {
+				if v, ok := env.Constants[key]; ok {
+					return v, nil
+				}
+			}
+		}
 		if v, ok := env.Constants[e.Name]; ok {
 			return v, nil
 		}
@@ -1537,6 +1633,7 @@ func phpReplacement(rep string) string {
 }
 
 func callStatic(class, method string, vals []Val, env Env) (Val, error) {
+	class = env.className(class)
 	short := class[strings.LastIndex(class, "\\")+1:]
 	for _, key := range []string{class + "::" + method, short + "::" + method} {
 		if fn, ok := env.Statics[key]; ok {
@@ -1619,6 +1716,13 @@ func callMethod(e *Expr, scope Scope, env Env) (Val, error) {
 		return BoolVal(tv.Date.Time.Before(env.Now.Time)), nil
 	case "isFuture":
 		return BoolVal(tv.Date.Time.After(env.Now.Time)), nil
+	case "diffForHumans":
+		switch {
+		case len(vals) == 0:
+			return StrVal(diffForHumans(tv.Date, env.Now, true)), nil
+		case len(vals) == 1 && vals[0].Kind == KindDate:
+			return StrVal(diffForHumans(tv.Date, vals[0].Date, false)), nil
+		}
 	case "diffInDays":
 		if len(vals) == 2 && vals[0].Kind == KindDate && vals[1].IsTruthy() {
 			return IntVal(tv.Date.WholeDaysBetween(vals[0].Date)), nil
