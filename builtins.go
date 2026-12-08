@@ -943,6 +943,8 @@ func init() {
 			return HTMLVal(`<input type="hidden" name="_method" value="` + s + `">`), err
 		}},
 	}
+	addHelpers(builtins, builtinStatics)
+	addDirectiveHelpers(builtins, builtinStatics)
 }
 
 // builtinStatics are keyed by the class name without its namespace.
@@ -995,117 +997,4 @@ var builtinStatics = map[string]builtin{
 		return StrVal(s), nil
 	}},
 	"Arr::flatten": {1, func(args []Val, _ Env) (Val, error) { return list(flatten(args[0], nil)), nil }},
-}
-
-// arrayMethod provides the Laravel collection methods that templates call on
-// lists of data.
-func arrayMethod(target Val, method string, args []Val) (Val, error) {
-	entries := target.Array
-	values := arrayValues(target)
-	key := func(v Val, name Val) Val {
-		k, err := KeyFromVal(name)
-		if err != nil {
-			return NullVal()
-		}
-		if v.Kind == KindObject {
-			p, _ := v.Obj.Property(k.String())
-			return p
-		}
-		item, _ := v.Get(k)
-		return item
-	}
-	switch method {
-	case "count":
-		return IntVal(int64(len(entries))), nil
-	case "isEmpty":
-		return BoolVal(len(entries) == 0), nil
-	case "isNotEmpty":
-		return BoolVal(len(entries) > 0), nil
-	case "all", "toArray":
-		return target, nil
-	case "first":
-		if len(values) > 0 {
-			return values[0], nil
-		}
-		return NullVal(), nil
-	case "last":
-		if len(values) > 0 {
-			return values[len(values)-1], nil
-		}
-		return NullVal(), nil
-	case "values":
-		return list(values), nil
-	case "keys":
-		keys := make([]Val, len(entries))
-		for i, e := range entries {
-			keys[i] = keyToVal(e.Key)
-		}
-		return list(keys), nil
-	}
-	if len(args) >= 1 {
-		switch method {
-		case "has":
-			k, err := KeyFromVal(args[0])
-			if err != nil {
-				return NullVal(), err
-			}
-			_, ok := target.Get(k)
-			return BoolVal(ok), nil
-		case "get":
-			k, err := KeyFromVal(args[0])
-			if err != nil {
-				return NullVal(), err
-			}
-			if v, ok := target.Get(k); ok {
-				return v, nil
-			}
-			if len(args) > 1 {
-				return args[1], nil
-			}
-			return NullVal(), nil
-		case "contains":
-			for _, v := range values {
-				if (len(args) == 1 && v.LooseEq(args[0])) || (len(args) == 2 && key(v, args[0]).LooseEq(args[1])) {
-					return BoolVal(true), nil
-				}
-			}
-			return BoolVal(false), nil
-		case "pluck":
-			out := make([]Val, len(values))
-			for i, v := range values {
-				out[i] = key(v, args[0])
-			}
-			return list(out), nil
-		case "sortBy", "sortByDesc":
-			sorted := slices.Clone(entries)
-			sign := 1
-			if method == "sortByDesc" {
-				sign = -1
-			}
-			slices.SortStableFunc(sorted, func(a, b Entry) int {
-				return sign * compareValues(key(a.Val, args[0]), key(b.Val, args[0]))
-			})
-			return ArrayVal(sorted), nil
-		}
-	}
-	if method == "implode" {
-		parts := make([]string, len(values))
-		glue := ""
-		var err error
-		if len(args) > 0 {
-			if glue, err = args[len(args)-1].ToPHPString(); err != nil {
-				return NullVal(), err
-			}
-		}
-		for i, v := range values {
-			if len(args) == 2 {
-				v = key(v, args[0])
-			}
-			if parts[i], err = v.ToPHPString(); err != nil {
-				return NullVal(), err
-			}
-		}
-		return StrVal(strings.Join(parts, glue)), nil
-	}
-	return NullVal(), NewError(fmt.Sprintf("Call to a member function %s() on array", method))
 }

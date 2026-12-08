@@ -114,6 +114,11 @@ func (b *errorBag) Call(method string, args []Val) (Val, error) {
 		return listOfStrings(matching()), nil
 	case "all":
 		return listOfStrings(b.all()), nil
+	case "getbag": // only the default bag holds messages
+		if key == "" || key == "default" {
+			return ObjectVal(b), nil
+		}
+		return ErrorBag(nil), nil
 	case "any", "isnotempty":
 		return BoolVal(len(b.all()) > 0), nil
 	case "isempty":

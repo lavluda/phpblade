@@ -28,6 +28,15 @@ const (
 	NodeBreak
 	NodeContinue
 	NodeOnce
+	NodeViewComponent
+	NodeSlot
+	NodeProps
+	NodeAware
+	NodeSwitch
+	NodeWhile
+	NodeEach
+	NodeError
+	NodeSession
 )
 
 // SectionMode says what ending a section does to content it already has.
@@ -43,14 +52,6 @@ const (
 type IfBranch struct {
 	Condition *Expr
 	Body      []Node
-}
-
-// Statement is one PHP statement from @php or <?php ?>.
-type Statement struct {
-	Echo bool
-	Expr *Expr
-	Use  string // class imported by a `use` statement, which has no Expr
-	As   string // the name it is imported as
 }
 
 // Binding is one variable of `@foreach($rows as [$a, 'key' => $b])`.
@@ -92,6 +93,8 @@ type Node struct {
 	ID          *Expr // the id of @once and @pushOnce; nil means this place
 	Destructure []Binding
 	IfExists    bool    // @includeIf
+	First       bool    // @includeFirst
+	Isolated    bool    // @includeIsolated
 	Args        []*Expr // arguments of a custom directive; init part of @for
 	Step        []*Expr // step part of @for
 	Statements  []Statement
@@ -118,12 +121,11 @@ type Options struct {
 	Conditions []string // @name(...) ... @endname
 }
 
-// Blade directives that this package knows of but does not implement.
+// Blade directives that this package knows of but does not implement. A program
+// can provide one of them in Env.Directives or Env.Conditions.
 var unsupportedDirectives = []string{
-	"while", "endwhile", "switch", "case", "default", "endswitch", "auth", "endauth", "guest",
-	"endguest", "can", "endcan", "cannot", "endcannot", "env", "endenv", "production", "endproduction", "includefirst",
-	"each", "component", "endcomponent", "slot", "endslot", "endlang", "style", "error", "enderror", "props", "aware",
-	"livewire", "vite", "dd", "dump", "use", "elseunless",
+	"endlang", "livewire", "livewirestyles", "livewirescripts", "vite", "vitereactrefresh", "dd", "dump", "can't",
+	"cspnonce", "teleport", "endteleport", "persist", "endpersist", "volt", "endvolt",
 }
 
 // Compile parses a Blade template source into a Template AST.
@@ -133,7 +135,7 @@ func Compile(source string) (*Template, error) {
 
 // CompileWith is Compile for templates that use custom directives.
 func CompileWith(source string, options Options) (*Template, error) {
-	c := &compiler{source: source, template: &Template{}, options: options}
+	c := &compiler{source: stripComments(source), template: &Template{}, options: options}
 	nodes, end, err := c.block(nil)
 	if err != nil {
 		return nil, err
@@ -146,6 +148,41 @@ func CompileWith(source string, options Options) (*Template, error) {
 	}
 	c.template.Nodes = nodes
 	return c.template, nil
+}
+
+// Blocks that Blade keeps as written: comments inside them are not removed.
+var uncompiledBlocks = [][2]string{{"@verbatim", "@endverbatim"}, {"@php", "@endphp"}}
+
+// stripComments removes {{-- --}} before anything else is compiled, as Blade
+// does, so that what surrounds a comment becomes adjacent.
+func stripComments(source string) string {
+	if !strings.Contains(source, "{{--") {
+		return source
+	}
+	var out strings.Builder
+next:
+	for i := 0; i < len(source); {
+		rest := source[i:]
+		if strings.HasPrefix(rest, "{{--") {
+			if end := strings.Index(rest[4:], "--}}"); end >= 0 {
+				i += end + 8
+				continue
+			}
+		}
+		for _, block := range uncompiledBlocks {
+			// "@php(...)" is not a block.
+			if strings.HasPrefix(rest, block[0]) && !strings.HasPrefix(strings.TrimLeft(rest[len(block[0]):], " \t"), "(") {
+				if end := strings.Index(rest, block[1]); end >= 0 {
+					out.WriteString(rest[:end+len(block[1])])
+					i += end + len(block[1])
+					continue next
+				}
+			}
+		}
+		out.WriteByte(source[i])
+		i++
+	}
+	return out.String()
 }
 
 func trimLeadingNewlines(nodes []Node) []Node {
@@ -164,6 +201,7 @@ type blockEnd struct {
 	name    string
 	args    string
 	hasArgs bool
+	cond    *Expr // the condition of @elseauth and the like
 }
 
 type compiler struct {
@@ -182,12 +220,7 @@ func (c *compiler) block(closers []string) ([]Node, *blockEnd, error) {
 
 		switch {
 		case strings.HasPrefix(rest, "{{--"):
-			end := strings.Index(rest, "--}}")
-			if end < 0 {
-				return nil, nil, NewError("Unclosed Blade comment")
-			}
-			c.position += end + 4
-			c.swallowLineBreak()
+			return nil, nil, NewError("Unclosed Blade comment")
 
 		case strings.HasPrefix(rest, "{!!"):
 			end := closing(rest, 3, "!!}")
@@ -239,6 +272,9 @@ func (c *compiler) block(closers []string) ([]Node, *blockEnd, error) {
 				return nil, nil, NewError("Unclosed component tag")
 			}
 			name := strings.TrimSpace(rest[:end]) + ">"
+			if name == "</x-slot>" || strings.HasPrefix(name, "</x-slot:") {
+				name = "</x-slot>"
+			}
 			if !slices.Contains(closers, name) {
 				return nil, nil, NewError(fmt.Sprintf("Unexpected %s", name))
 			}
@@ -337,17 +373,20 @@ func (c *compiler) statements(nodes *[]Node, code string) error {
 		return err
 	}
 	for _, s := range statements {
-		if s.Use == "" {
-			continue
+		if s.Use != "" {
+			c.addImport(s.As, s.Use)
 		}
-		if c.template.Imports == nil {
-			c.template.Imports = map[string]string{}
-		}
-		c.template.Imports[s.As] = s.Use
 	}
 	c.flush(nodes)
 	*nodes = append(*nodes, Node{Kind: NodeStatements, Statements: statements})
 	return nil
+}
+
+func (c *compiler) addImport(name, class string) {
+	if c.template.Imports == nil {
+		c.template.Imports = map[string]string{}
+	}
+	c.template.Imports[name] = class
 }
 
 // skipString returns the index after the PHP string that starts at i, or -1.
@@ -448,9 +487,18 @@ func (c *compiler) directive(nodes *[]Node, closers []string) (*blockEnd, error)
 	if base, ok := strings.CutPrefix(name, "end"); ok && slices.Contains(c.options.Conditions, base) {
 		conditionEnd = true
 	}
-	if !custom && !condition && !conditionEnd && !slices.Contains(knownDirectives, lower) {
+	// A custom condition also has @elsename and @unlessname.
+	elseOf, unlessOf := "", ""
+	if base, ok := strings.CutPrefix(name, "else"); ok && slices.Contains(c.options.Conditions, base) {
+		elseOf = base
+	}
+	if base, ok := strings.CutPrefix(name, "unless"); ok && slices.Contains(c.options.Conditions, base) {
+		unlessOf = base
+	}
+	if !custom && !condition && !conditionEnd && elseOf == "" && unlessOf == "" && !slices.Contains(knownDirectives, lower) {
 		if slices.Contains(unsupportedDirectives, lower) {
-			return nil, NewError(fmt.Sprintf("The Blade directive @%s is not supported by this Blade renderer", name))
+			return nil, NewError(fmt.Sprintf(
+				"The Blade directive @%s is not supported by this Blade renderer; register it in Env.Directives", name))
 		}
 		// Not a directive: keep "@name" and compile what follows as usual.
 		if hasParen && !slices.Contains(c.template.Literal, name) {
@@ -492,18 +540,51 @@ func (c *compiler) directive(nodes *[]Node, closers []string) (*blockEnd, error)
 		*nodes = append(*nodes, Node{Kind: NodeDirective, Name: name, Args: parsed})
 		return nil, nil
 	}
-	if condition {
+	if elseOf != "" {
 		parsed, err := parseList(args)
 		if err != nil {
 			return nil, err
 		}
+		if !slices.Contains(closers, "elseif") {
+			return nil, NewError(fmt.Sprintf("Unexpected @%s", name))
+		}
+		return &blockEnd{name: "elseif", cond: &Expr{Kind: ExprCondition, Name: elseOf, Args: parsed}}, nil
+	}
+	if condition || unlessOf != "" {
+		parsed, err := parseList(args)
+		if err != nil {
+			return nil, err
+		}
+		cond := &Expr{Kind: ExprCondition, Name: name, Args: parsed}
+		if unlessOf != "" {
+			cond.Name = unlessOf
+			cond = not(cond)
+		}
 		c.flush(nodes)
-		node, err := c.conditional(&Expr{Kind: ExprCondition, Name: name, Args: parsed}, "@"+name)
+		node, err := c.conditional(cond, "@"+name)
 		if err != nil {
 			return nil, err
 		}
 		*nodes = append(*nodes, node)
 		return nil, nil
+	}
+
+	// Blade has no @elseenv or @elseproduction.
+	if base, ok := strings.CutPrefix(lower, "else"); ok && base != "if" && base != "" && base != "env" && base != "production" {
+		parsed, err := parseList(args)
+		if err != nil {
+			return nil, err
+		}
+		cond, found, err := builtinCondition(base, parsed)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			if !slices.Contains(closers, "elseif") {
+				return nil, NewError(fmt.Sprintf("Unexpected @%s", name))
+			}
+			return &blockEnd{name: "elseif", cond: cond}, nil
+		}
 	}
 
 	end := &blockEnd{name: lower, args: args, hasArgs: hasArgs}
@@ -523,16 +604,25 @@ func (c *compiler) directive(nodes *[]Node, closers []string) (*blockEnd, error)
 var (
 	// In compiled PHP these all become endif, so Blade lets them close any
 	// conditional.
-	conditionEnds = []string{"endif", "endunless", "endisset", "endempty"}
-	blockClosers  = []string{
+	conditionEnds = []string{
+		"endif", "endunless", "endisset", "endempty", "endauth", "endguest", "endenv", "endproduction", "endcan",
+		"endcannot", "endcanany",
+	}
+	blockClosers = []string{
 		"else", "elseif", "endforeach", "endforelse", "endfor", "endsection", "stop", "show", "overwrite", "append",
-		"endpush", "endprepend", "endonce", "endpushonce", "endprependonce",
+		"endpush", "endprepend", "endonce", "endpushonce", "endprependonce", "case", "default", "endswitch",
+		"endwhile", "enderror", "endsession", "endcontext", "endfragment", "endcomponent", "endslot", "endpushif", "elsepushif",
+		"elsepush",
 	}
 	knownDirectives = slices.Concat(conditionEnds, blockClosers, []string{
 		"extends", "section", "yield", "parent", "hassection", "sectionmissing", "if", "unless", "isset", "empty",
 		"foreach", "forelse", "for", "break", "continue", "include", "includeif", "includewhen", "includeunless",
 		"push", "prepend", "stack", "php", "endphp", "verbatim", "endverbatim", "csrf", "method", "lang", "json",
 		"class", "checked", "selected", "disabled", "readonly", "required", "inject", "once", "pushonce", "prependonce",
+		"auth", "guest", "env", "production", "can", "cannot", "canany", "elseauth", "elseguest", "elsecan",
+		"elsecannot", "elsecanany", "switch", "while", "each", "component", "slot", "props", "aware", "error", "use",
+		"includefirst", "includeisolated", "style", "bool", "js", "choice", "pushif", "hasstack", "session",
+		"fragment", "context",
 	})
 )
 
@@ -607,6 +697,14 @@ func (c *compiler) statement(nodes *[]Node, name, lower, args string, hasArgs bo
 		return nil
 	case "endphp", "endverbatim":
 		return NewError(fmt.Sprintf("Unexpected @%s", name))
+	case "auth", "guest", "production":
+		if !hasArgs {
+			cond, _, err := builtinCondition(lower, nil)
+			if err != nil {
+				return err
+			}
+			return c.addConditional(nodes, cond, "@"+name)
+		}
 	}
 
 	if !hasArgs {
@@ -624,6 +722,8 @@ func (c *compiler) statement(nodes *[]Node, name, lower, args string, hasArgs bo
 		return c.loop(nodes, lower, args)
 	case "for":
 		return c.forLoop(nodes, args)
+	case "use":
+		return c.addUse(args)
 	}
 
 	list, err := parseList(args)
@@ -654,7 +754,64 @@ func (c *compiler) statement(nodes *[]Node, name, lower, args string, hasArgs bo
 		return Node{Kind: NodeIf, Branches: []IfBranch{{Condition: cond, Body: []Node{{Kind: NodeText, Text: lower}}}}}
 	}
 
+	if cond, found, err := builtinCondition(lower, list); found {
+		if err != nil {
+			return err
+		}
+		return c.addConditional(nodes, cond, "@"+name)
+	}
+
 	switch lower {
+	case "switch":
+		return c.switchBlock(nodes, list[0])
+	case "while":
+		c.flush(nodes)
+		body, _, err := c.until("@while", "endwhile")
+		if err != nil {
+			return err
+		}
+		add(Node{Kind: NodeWhile, Expression: list[0], Body: body})
+	case "error":
+		return c.errorBlock(nodes, list)
+	case "session", "context":
+		c.flush(nodes)
+		body, _, err := c.until("@"+lower, "end"+lower)
+		if err != nil {
+			return err
+		}
+		add(Node{Kind: NodeSession, Name: lower, Expression: list[0], Body: body})
+	case "fragment":
+		c.flush(nodes)
+		body, _, err := c.until("@fragment", "endfragment")
+		if err != nil {
+			return err
+		}
+		*nodes = append(*nodes, body...)
+	case "pushif":
+		if len(list) < 2 {
+			return NewError("@pushIf needs a condition and a stack name")
+		}
+		return c.pushIf(nodes, list)
+	case "hasstack":
+		return c.addConditional(nodes, callExpr("__stack", list...), "@"+name)
+	case "component", "slot", "each", "includefirst", "includeisolated":
+		return c.viewDirective(nodes, lower, list)
+	case "props":
+		add(Node{Kind: NodeProps, Expression: list[0]})
+	case "aware":
+		add(Node{Kind: NodeAware, Expression: list[0]})
+	case "style":
+		add(Node{Kind: NodeText, Text: `style="`})
+		add(Node{Kind: NodeEcho, Expression: &Expr{Kind: ExprStaticCall, Class: "Arr", Method: "toCssStyles", Args: list}})
+		add(Node{Kind: NodeText, Text: `"`})
+	case "bool":
+		add(Node{Kind: NodeEcho, Raw: true, Expression: &Expr{
+			Kind: ExprTernary, Cond: list[0], WhenTrue: literal(StrVal("true")), WhenFalse: literal(StrVal("false")),
+		}})
+	case "js":
+		add(Node{Kind: NodeEcho, Raw: true, Expression: &Expr{Kind: ExprStaticCall, Class: "Js", Method: "from", Args: list}})
+	case "choice":
+		add(Node{Kind: NodeEcho, Raw: true, Expression: callExpr("trans_choice", list...)})
 	case "unless":
 		return c.addConditional(nodes, &Expr{Kind: ExprNot, Left: list[0]}, "@unless")
 	case "isset":
@@ -662,9 +819,9 @@ func (c *compiler) statement(nodes *[]Node, name, lower, args string, hasArgs bo
 	case "empty":
 		return c.addConditional(nodes, &Expr{Kind: ExprEmpty, Left: list[0]}, "@empty")
 	case "hassection", "sectionmissing":
-		cond := &Expr{Kind: ExprStaticCall, Class: "View", Method: "hasSection", Args: list}
+		cond := callExpr("__section", list...)
 		if lower == "sectionmissing" {
-			cond = &Expr{Kind: ExprNot, Left: cond}
+			cond = not(cond)
 		}
 		return c.addConditional(nodes, cond, "@"+name)
 
@@ -805,6 +962,9 @@ func (c *compiler) conditional(cond *Expr, what string) (Node, error) {
 			node.HasElse = true
 			return node, nil
 		}
+		if cond = end.cond; cond != nil {
+			continue
+		}
 		if !end.hasArgs {
 			return Node{}, NewError("@elseif needs arguments")
 		}
@@ -849,26 +1009,9 @@ func (c *compiler) forLoop(nodes *[]Node, args string) error {
 	if err != nil {
 		return err
 	}
-	var parts [3][]*Expr
-	part := 0
-	p := &parser{tokens: tokens, source: args}
-	for p.pos < len(p.tokens) {
-		if p.eatOp(";") {
-			part++
-			if part > 2 {
-				return p.err("@for has three parts")
-			}
-			continue
-		}
-		expr, err := p.expression(0)
-		if err != nil {
-			return err
-		}
-		parts[part] = append(parts[part], expr)
-		p.eatOp(",")
-	}
-	if part != 2 {
-		return p.err("@for has three parts")
+	parts, err := forParts(tokens, args)
+	if err != nil {
+		return err
 	}
 	node := Node{Kind: NodeFor, Args: parts[0], Step: parts[2]}
 	if len(parts[1]) > 0 {
@@ -882,7 +1025,7 @@ func (c *compiler) forLoop(nodes *[]Node, args string) error {
 	return nil
 }
 
-// component compiles <x-name .../> and <x-name ...>slot</x-name>.
+// component compiles <x-name .../>, <x-name ...>slot</x-name> and <x-slot>.
 func (c *compiler) component(nodes *[]Node) error {
 	i := c.position + len("<x-")
 	src := c.source
@@ -891,11 +1034,71 @@ func (c *compiler) component(nodes *[]Node) error {
 		nameEnd++
 	}
 	name := src[i:nameEnd]
-	if name == "" || name == "slot" || strings.HasPrefix(name, "slot:") || name == "dynamic-component" {
-		return NewError(fmt.Sprintf("The component tag <x-%s> is not supported by this Blade renderer", name))
+	if name == "" {
+		return NewError("A component tag has no name")
 	}
-	node := Node{Kind: NodeComponent, Name: stripNamespace(name)}
+	node := Node{Kind: NodeComponent, Name: name}
+	closer := "</x-" + name + ">"
+	inline, isSlot := strings.CutPrefix(name, "slot:")
+	if isSlot = isSlot || name == "slot"; isSlot {
+		node = Node{Kind: NodeSlot, Name: inline}
+		if name == "slot" {
+			node.Name = ""
+		} else if strings.Contains(inline, "-") {
+			node.Name = camel(inline)
+		}
+		closer = "</x-slot>"
+	}
 	i = nameEnd
+	attributes, end, selfClosing, err := c.tagAttributes(i, name)
+	if err != nil {
+		return err
+	}
+	node.Attributes = attributes
+	if isSlot {
+		// <x-slot name="title"> and <x-slot :name="$field">
+		if node.Name == "" {
+			at := slices.IndexFunc(attributes, func(a Attribute) bool { return a.Name == "name" })
+			if at < 0 {
+				return NewError("<x-slot> needs a name")
+			}
+			named := attributes[at]
+			switch {
+			case named.Expr != nil:
+				node.NameExpr = named.Expr
+			case len(named.Value) == 1 && named.Value[0].Kind == NodeText:
+				node.Name = named.Value[0].Text
+			default:
+				return NewError("<x-slot> needs a plain name")
+			}
+			node.Attributes = slices.Delete(attributes, at, at+1)
+		}
+	}
+	c.position = end
+	if isSlot {
+		c.text.WriteByte(' ') // Laravel leaves a space where a slot tag was
+	}
+	c.flush(nodes)
+	if !selfClosing {
+		body, _, err := c.until("<x-"+name+">", closer)
+		if err != nil {
+			return err
+		}
+		node.Body = body
+	}
+	// A line break right after a component or slot is not printed.
+	c.swallowLineBreak()
+	*nodes = append(*nodes, node)
+	return nil
+}
+
+// tagAttributes reads the attributes of a component tag from i, and returns the
+// position after the tag.
+func (c *compiler) tagAttributes(i int, name string) (attributes []Attribute, end int, selfClosing bool, err error) {
+	src := c.source
+	fail := func(format string) ([]Attribute, int, bool, error) {
+		return nil, 0, false, NewError(fmt.Sprintf(format, name))
+	}
 	space := func() {
 		for i < len(src) && strings.IndexByte(" \t\r\n", src[i]) >= 0 {
 			i++
@@ -903,149 +1106,102 @@ func (c *compiler) component(nodes *[]Node) error {
 	}
 	for {
 		space()
+		rest := src[i:]
 		switch {
 		case i >= len(src):
-			return NewError(fmt.Sprintf("<x-%s> is not closed", name))
-		case strings.HasPrefix(src[i:], "/>"):
-			c.position = i + 2
-			c.flush(nodes)
-			*nodes = append(*nodes, node)
-			return nil
-		case src[i] == '>':
-			c.position = i + 1
-			c.flush(nodes)
-			body, _, err := c.until("<x-"+name+">", "</x-"+name+">")
-			if err != nil {
-				return err
+			return fail("<x-%s> is not closed")
+		case strings.HasPrefix(rest, "/>"):
+			return attributes, i + 2, true, nil
+		case rest[0] == '>':
+			return attributes, i + 1, false, nil
+		case strings.HasPrefix(rest, "{{"): // {{ $attributes->merge(...) }}
+			closeAt := closing(rest, 2, "}}")
+			if closeAt < 0 {
+				return fail("Unclosed {{ }} in <x-%s>")
 			}
-			node.Body = body
-			*nodes = append(*nodes, node)
-			return nil
+			expr, err := Parse(strings.TrimSpace(rest[2:closeAt]))
+			if err != nil {
+				return nil, 0, false, err
+			}
+			attributes = append(attributes, Attribute{Name: "attributes", Expr: expr})
+			i += closeAt + 2
+			continue
+		case strings.HasPrefix(rest, "@class(") || strings.HasPrefix(rest, "@style("):
+			attribute, function := "class", "toCssClasses"
+			if rest[1] == 's' {
+				attribute, function = "style", "toCssStyles"
+			}
+			open := strings.IndexByte(rest, '(')
+			closeAt := matchingParen(rest[open:])
+			if closeAt < 0 {
+				return fail("Unbalanced parentheses in <x-%s>")
+			}
+			expr, err := Parse(rest[open+1 : open+closeAt])
+			if err != nil {
+				return nil, 0, false, err
+			}
+			attributes = append(attributes, Attribute{Name: attribute, Expr: &Expr{
+				Kind: ExprStaticCall, Class: "Arr", Method: function, Args: []*Expr{expr},
+			}})
+			i += open + closeAt + 1
+			continue
 		}
 		start := i
 		for i < len(src) && strings.IndexByte(" \t\r\n=/>", src[i]) < 0 {
 			i++
 		}
 		if i == start {
-			return NewError(fmt.Sprintf("Bad attribute in <x-%s>", name))
+			return fail("Bad attribute in <x-%s>")
 		}
 		attr := Attribute{Name: src[start:i]}
 		space()
 		if i >= len(src) || src[i] != '=' {
-			attr.Expr = &Expr{Kind: ExprLit, Lit: BoolVal(true)}
-			node.Attributes = append(node.Attributes, attr)
+			if variable, ok := strings.CutPrefix(attr.Name, ":$"); ok { // :$name
+				attr = Attribute{Name: variable, Expr: &Expr{Kind: ExprVar, Name: variable}}
+			} else {
+				attr.Expr = literal(BoolVal(true))
+			}
+			attributes = append(attributes, attr)
 			continue
 		}
 		i++
 		space()
 		if i >= len(src) || (src[i] != '"' && src[i] != '\'') {
-			return NewError(fmt.Sprintf("Attribute values of <x-%s> must be quoted", name))
+			return fail("Attribute values of <x-%s> must be quoted")
 		}
 		quote := src[i]
 		i++
 		start = i
 		for i < len(src) && src[i] != quote {
 			if strings.HasPrefix(src[i:], "{{") {
-				if end := closing(src[i:], 2, "}}"); end >= 0 {
-					i += end + 1
+				if closeAt := closing(src[i:], 2, "}}"); closeAt >= 0 {
+					i += closeAt + 1
 				}
 			}
 			i++
 		}
 		if i >= len(src) {
-			return NewError(fmt.Sprintf("<x-%s> is not closed", name))
+			return fail("<x-%s> is not closed")
 		}
 		value := src[start:i]
 		i++
 		if bound, ok := strings.CutPrefix(attr.Name, ":"); ok && !strings.HasPrefix(bound, ":") {
 			expr, err := Parse(value)
 			if err != nil {
-				return err
+				return nil, 0, false, err
 			}
 			attr.Name, attr.Expr = bound, expr
 		} else {
+			if ok { // ::name is the literal attribute :name
+				attr.Name = bound
+			}
 			inner, err := CompileWith(value, c.options)
 			if err != nil {
-				return err
+				return nil, 0, false, err
 			}
 			attr.Value = inner.Nodes
 		}
-		node.Attributes = append(node.Attributes, attr)
-	}
-}
-
-// ParseStatements parses the PHP of @php and <?php ?>: expressions,
-// assignments, echo and use, separated by semicolons. A helper declared as
-// `if (! function_exists('f')) { function f() {...} }` is left out: the program
-// provides f.
-func ParseStatements(source string) ([]Statement, error) {
-	tokens, err := lex(dropGuardedFunctions(source))
-	if err != nil {
-		return nil, err
-	}
-	p := &parser{tokens: tokens, source: source}
-	var statements []Statement
-	for p.pos < len(p.tokens) {
-		if p.eatOp(";") {
-			continue
-		}
-		if tok, _ := p.peek(); tok.kind == tokIdent && strings.EqualFold(tok.str, "use") {
-			p.pos++
-			imports, err := p.imports()
-			if err != nil {
-				return nil, err
-			}
-			statements = append(statements, imports...)
-			continue
-		}
-		echo := false
-		if tok, _ := p.peek(); tok.kind == tokIdent && strings.EqualFold(tok.str, "echo") {
-			p.pos++
-			echo = true
-		}
-		for {
-			expr, err := p.expression(0)
-			if err != nil {
-				return nil, err
-			}
-			statements = append(statements, Statement{Echo: echo, Expr: expr})
-			if !echo || !p.eatOp(",") {
-				break
-			}
-		}
-		if p.pos < len(p.tokens) && !p.eatOp(";") {
-			return nil, p.err("only expressions, assignments, echo and use are supported")
-		}
-	}
-	return statements, nil
-}
-
-// imports parses what follows `use`: `A\B [as C], D\E;`.
-func (p *parser) imports() ([]Statement, error) {
-	var out []Statement
-	for {
-		class, err := p.next()
-		if err != nil || class.kind != tokIdent {
-			return nil, p.err("`use` needs a class name")
-		}
-		full := strings.TrimLeft(class.str, "\\")
-		alias := full[strings.LastIndex(full, "\\")+1:]
-		if tok, ok := p.peek(); ok && tok.kind == tokIdent && strings.EqualFold(tok.str, "as") {
-			p.pos++
-			name, err := p.next()
-			if err != nil || name.kind != tokIdent {
-				return nil, p.err("`as` needs a name")
-			}
-			alias = name.str
-		}
-		out = append(out, Statement{Use: full, As: alias})
-		if p.eatOp(",") {
-			continue
-		}
-		if p.pos < len(p.tokens) && !p.eatOp(";") {
-			return nil, p.err("only classes can be imported")
-		}
-		return out, nil
+		attributes = append(attributes, attr)
 	}
 }
 
@@ -1105,6 +1261,17 @@ func matchingParen(text string) int {
 		case '\'', '"':
 			if next := skipString(text, i); next >= 0 {
 				i = next - 1
+			}
+		case '/':
+			// Comments may hold quotes and parentheses.
+			if strings.HasPrefix(text[i:], "/*") {
+				if end := strings.Index(text[i+2:], "*/"); end >= 0 {
+					i += end + 3
+				}
+			} else if strings.HasPrefix(text[i:], "//") && (i == 0 || text[i-1] != ':') {
+				if end := strings.IndexByte(text[i:], '\n'); end >= 0 {
+					i += end
+				}
 			}
 		}
 	}

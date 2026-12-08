@@ -3,6 +3,7 @@ package blade
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"regexp"
 	"strconv"
 	"strings"
@@ -43,11 +44,16 @@ type Env struct {
 	// Shared variables are visible in every view and component, like
 	// View::share.
 	Shared Scope
+	// Components back class based <x-name> components.
+	Components map[string]Component
+	// Environment is what @env and @production test; empty means "production".
+	Environment string
 	// NoDoubleEncode makes {{ }} leave existing HTML entities as they are,
 	// like Blade::withoutDoubleEncoding.
 	NoDoubleEncode bool
 
 	state   *renderState
+	calls   *int              // depth of closure calls, shared by all closures
 	imports map[string]string // `use` statements of the view being rendered
 }
 
@@ -57,6 +63,19 @@ func (env Env) className(name string) string {
 		return full
 	}
 	return name
+}
+
+// imported resolves a name imported with `use function` or `use const`: the
+// full name if it is registered, else the short one.
+func imported[V any](env Env, kind, name string, registered map[string]V) string {
+	full, ok := env.imports[kind+" "+name]
+	if !ok {
+		return name
+	}
+	if _, ok := registered[full]; ok {
+		return full
+	}
+	return full[strings.LastIndex(full, "\\")+1:]
 }
 
 // ExprKind identifies an expression AST node.
@@ -89,6 +108,13 @@ const (
 	ExprStep
 	ExprConstant
 	ExprCondition
+	ExprInvoke
+	ExprClosure
+	ExprInstanceOf
+	ExprNew
+	ExprSilence
+	ExprMatch
+	ExprSpread
 )
 
 // CastKind identifies a PHP type cast.
@@ -100,6 +126,7 @@ const (
 	CastBool
 	CastFloat
 	CastArray
+	CastObject
 )
 
 // ArrayItem is one element in a PHP array literal `[k => v]` or `[v]`.
@@ -127,6 +154,17 @@ type Expr struct {
 	ArrayItems []ArrayItem
 	Op         string // operator of a comparison, arithmetic or assignment
 	NullSafe   bool   // part of a ?-> chain
+	Member     *Expr  // computed name: $$name, $a->$name, $a->{...}
+	Params     []Param
+	Captures   []string // nil captures the whole scope
+	Statements []Statement
+	Arms       []Arm
+}
+
+// Arm is one arm of a match expression; nil Conditions is default.
+type Arm struct {
+	Conditions []*Expr
+	Result     *Expr
 }
 
 // ---- lexer ----
@@ -152,9 +190,9 @@ type token struct {
 }
 
 var operators = []string{
-	"===", "!==", "<=>", "??=", "?->", "??", "&&", "||", "==", "!=", "<>", "<=", ">=", "=>", "->", "::",
+	"===", "!==", "<=>", "??=", "?->", "...", "??", "&&", "||", "==", "!=", "<>", "<=", ">=", "=>", "->", "::",
 	"++", "--", "+=", "-=", ".=", "*=", "/=",
-	"|", "&", "(", ")", "[", "]", ",", "?", ":", "!", ".", "-", "+", "*", "/", "%", "<", ">", "=", ";",
+	"|", "&", "{", "}", "@", "(", ")", "[", "]", ",", "?", ":", "!", ".", "-", "+", "*", "/", "%", "<", ">", "=", ";",
 }
 
 func lex(source string) ([]token, error) {
@@ -187,6 +225,11 @@ func lex(source string) ([]token, error) {
 				return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 			})
 			if name == "" {
+				if i+1 < len(chars) && (chars[i+1] == '$' || chars[i+1] == '{') {
+					tokens = append(tokens, token{kind: tokOp, str: "$"})
+					i++
+					continue
+				}
 				return nil, NewError(fmt.Sprintf("Unsupported PHP in `%s`: a `$` without a name", source))
 			}
 			tokens = append(tokens, token{kind: tokVar, str: name})
@@ -206,7 +249,7 @@ func lex(source string) ([]token, error) {
 			i = next
 			continue
 		}
-		if ch >= '0' && ch <= '9' {
+		if (ch >= '0' && ch <= '9') || (ch == '.' && i+1 < len(chars) && chars[i+1] >= '0' && chars[i+1] <= '9') {
 			numStr, next := takeWhile(chars, i, func(r rune) bool {
 				return (r >= '0' && r <= '9') || r == '.'
 			})
@@ -399,19 +442,23 @@ func ParseForeach(source string) (iterable *Expr, keyVar string, hasKey bool, va
 // parseForeach also accepts `[$a, $b]`, `['key' => $a]` and `list($a, $b)` as
 // the value, which it returns as bindings.
 func parseForeach(source string) (iterable *Expr, keyVar string, hasKey bool, valVar string, bindings []Binding, err error) {
+	tokens, err := lex(source)
+	if err != nil {
+		return nil, "", false, "", nil, err
+	}
+	return foreachTokens(tokens, source)
+}
+
+func foreachTokens(tokens []token, source string) (iterable *Expr, keyVar string, hasKey bool, valVar string, bindings []Binding, err error) {
 	fail := func(e error) (*Expr, string, bool, string, []Binding, error) {
 		if e == nil {
 			e = NewError(fmt.Sprintf("Unsupported @foreach `%s`", source))
 		}
 		return nil, "", false, "", nil, e
 	}
-	tokens, err := lex(source)
-	if err != nil {
-		return fail(err)
-	}
 	split := -1
 	for i, tok := range tokens {
-		if tok.kind == tokIdent && tok.str == "as" {
+		if tok.kind == tokIdent && strings.EqualFold(tok.str, "as") {
 			split = i
 			break
 		}
@@ -431,6 +478,9 @@ func parseForeach(source string) (iterable *Expr, keyVar string, hasKey bool, va
 	p = &parser{tokens: tokens[split+1:], source: source}
 	if len(p.tokens) > 2 && p.tokens[0].kind == tokVar && p.tokens[1].kind == tokOp && p.tokens[1].str == "=>" {
 		keyVar, hasKey, p.pos = p.tokens[0].str, true, 2
+	}
+	if p.eatOp("&") {
+		return fail(p.err("by-reference variables are not supported"))
 	}
 	value, err := p.next()
 	if err != nil {
@@ -659,15 +709,18 @@ func (p *parser) expression(minPower uint8) (*Expr, error) {
 		// An assignment binds to the variable before it, whatever is further
 		// left: `!$x = f()` assigns first.
 		if power == powAssign {
-			if left.Kind != ExprVar {
-				return nil, p.err("only a variable can be assigned to")
+			switch {
+			case left.Kind == ExprVar || left.Kind == ExprIndex || left.Kind == ExprProperty:
+			case tok.str == "=" && (left.Kind == ExprArray || (left.Kind == ExprCall && strings.EqualFold(left.Name, "list"))):
+			default:
+				return nil, p.err("only variables, array elements and properties can be assigned to")
 			}
 			p.pos++
 			right, err := p.expression(powAssign)
 			if err != nil {
 				return nil, err
 			}
-			left = &Expr{Kind: ExprAssign, Name: left.Name, Op: tok.str, Right: right}
+			left = &Expr{Kind: ExprAssign, Name: left.Name, Left: left, Op: tok.str, Right: right}
 			continue
 		}
 		if power < minPower {
@@ -732,10 +785,17 @@ func (p *parser) expression(minPower uint8) (*Expr, error) {
 
 var casts = map[string]CastKind{
 	"int": CastInt, "integer": CastInt, "string": CastString, "bool": CastBool, "boolean": CastBool,
-	"float": CastFloat, "double": CastFloat, "array": CastArray,
+	"float": CastFloat, "double": CastFloat, "array": CastArray, "object": CastObject,
 }
 
 func (p *parser) unary() (*Expr, error) {
+	if p.eatOp("@") {
+		inner, err := p.unary()
+		if err != nil {
+			return nil, err
+		}
+		return &Expr{Kind: ExprSilence, Left: inner}, nil
+	}
 	if p.eatOp("!") {
 		inner, err := p.unary()
 		if err != nil {
@@ -758,11 +818,14 @@ func (p *parser) unary() (*Expr, error) {
 	}
 	for _, op := range []string{"++", "--"} {
 		if p.eatOp(op) {
-			tok, err := p.next()
-			if err != nil || tok.kind != tokVar {
+			target, err := p.postfix()
+			if err != nil {
+				return nil, err
+			}
+			if target.Kind != ExprVar && target.Kind != ExprIndex && target.Kind != ExprProperty {
 				return nil, p.err("only a variable can be incremented")
 			}
-			return &Expr{Kind: ExprStep, Name: tok.str, Op: op, Strict: true}, nil
+			return &Expr{Kind: ExprStep, Name: target.Name, Left: target, Op: op, Strict: true}, nil
 		}
 	}
 	if p.pos+2 < len(p.tokens) &&
@@ -778,7 +841,19 @@ func (p *parser) unary() (*Expr, error) {
 			return &Expr{Kind: ExprCast, Cast: cast, Left: inner}, nil
 		}
 	}
-	return p.postfix()
+	expr, err := p.postfix()
+	if err != nil || !p.eatWord("instanceof") {
+		return expr, err
+	}
+	tok, err := p.next()
+	if err != nil || (tok.kind != tokIdent && tok.kind != tokVar) {
+		return nil, p.err("instanceof needs a class name")
+	}
+	node := &Expr{Kind: ExprInstanceOf, Left: expr, Class: strings.TrimLeft(tok.str, "\\")}
+	if tok.kind == tokVar {
+		node.Class, node.Right = "", &Expr{Kind: ExprVar, Name: tok.str}
+	}
+	return node, nil
 }
 
 func (p *parser) postfix() (*Expr, error) {
@@ -790,6 +865,10 @@ func (p *parser) postfix() (*Expr, error) {
 	for {
 		switch {
 		case p.eatOp("["):
+			if p.eatOp("]") { // $a[] = ...
+				expr = &Expr{Kind: ExprIndex, Left: expr, NullSafe: nullSafe}
+				continue
+			}
 			idx, err := p.expression(0)
 			if err != nil {
 				return nil, err
@@ -799,23 +878,64 @@ func (p *parser) postfix() (*Expr, error) {
 			}
 			expr = &Expr{Kind: ExprIndex, Left: expr, Right: idx, NullSafe: nullSafe}
 		case p.eatOp("->") || p.peekNullSafe(&nullSafe):
+			name := ""
+			var member *Expr
 			tok, err := p.next()
-			if err != nil || tok.kind != tokIdent {
+			switch {
+			case err != nil:
+				return nil, p.err("a property or method name is missing")
+			case tok.kind == tokIdent:
+				name = tok.str
+			case tok.kind == tokVar:
+				member = &Expr{Kind: ExprVar, Name: tok.str}
+			case tok.kind == tokOp && tok.str == "{":
+				if member, err = p.expression(0); err != nil {
+					return nil, err
+				}
+				if err := p.expectOp("}"); err != nil {
+					return nil, err
+				}
+			default:
 				return nil, p.err("a property or method name is missing")
 			}
 			if !p.eatOp("(") {
-				expr = &Expr{Kind: ExprProperty, Left: expr, Name: tok.str, NullSafe: nullSafe}
+				expr = &Expr{Kind: ExprProperty, Left: expr, Name: name, Member: member, NullSafe: nullSafe}
 				continue
 			}
 			args, err := p.arguments()
 			if err != nil {
 				return nil, err
 			}
-			expr = &Expr{Kind: ExprMethod, Left: expr, Method: tok.str, Args: args, NullSafe: nullSafe}
+			expr = &Expr{Kind: ExprMethod, Left: expr, Method: name, Member: member, Args: args, NullSafe: nullSafe}
+		case (expr.Kind == ExprVar || expr.Kind == ExprIndex || expr.Kind == ExprProperty || expr.Kind == ExprInvoke ||
+			expr.Kind == ExprClosure) && p.eatOp("("):
+			args, err := p.arguments()
+			if err != nil {
+				return nil, err
+			}
+			expr = &Expr{Kind: ExprInvoke, Left: expr, Args: args, NullSafe: nullSafe}
+		case (expr.Kind == ExprVar || expr.Kind == ExprIndex || expr.Kind == ExprProperty) && p.eatOp("::"):
+			tok, err := p.next()
+			if err != nil || tok.kind != tokIdent {
+				return nil, p.err("a static method name is missing")
+			}
+			node := &Expr{Kind: ExprStaticCall, Left: expr, Method: tok.str}
+			if p.eatOp("(") {
+				if node.Args, err = p.arguments(); err != nil {
+					return nil, err
+				}
+			} else if !strings.EqualFold(tok.str, "class") {
+				return nil, p.err("only ::class and static methods can be read from a variable")
+			}
+			expr = node
 		case expr.Kind == ExprVar && p.eatOp("++"):
-			expr = &Expr{Kind: ExprStep, Name: expr.Name, Op: "++"}
+			expr = &Expr{Kind: ExprStep, Name: expr.Name, Left: expr, Op: "++"}
 		case expr.Kind == ExprVar && p.eatOp("--"):
-			expr = &Expr{Kind: ExprStep, Name: expr.Name, Op: "--"}
+			expr = &Expr{Kind: ExprStep, Name: expr.Name, Left: expr, Op: "--"}
+		case (expr.Kind == ExprIndex || expr.Kind == ExprProperty) && p.eatOp("++"):
+			expr = &Expr{Kind: ExprStep, Left: expr, Op: "++"}
+		case (expr.Kind == ExprIndex || expr.Kind == ExprProperty) && p.eatOp("--"):
+			expr = &Expr{Kind: ExprStep, Left: expr, Op: "--"}
 		default:
 			return expr, nil
 		}
@@ -837,9 +957,16 @@ func (p *parser) arguments() ([]*Expr, error) {
 		if p.eatOp(")") {
 			return args, nil
 		}
+		if p.pos+1 < len(p.tokens) && p.tokens[p.pos].kind == tokIdent && p.tokens[p.pos+1].kind == tokOp && p.tokens[p.pos+1].str == ":" {
+			return nil, p.err("named arguments are not supported")
+		}
+		spread := p.eatOp("...")
 		arg, err := p.expression(0)
 		if err != nil {
 			return nil, err
+		}
+		if spread {
+			arg = &Expr{Kind: ExprSpread, Left: arg}
 		}
 		args = append(args, arg)
 		if p.eatOp(")") {
@@ -891,6 +1018,23 @@ func (p *parser) primary() (*Expr, error) {
 		if tok.str == "[" {
 			return p.array("]")
 		}
+		if tok.str == "&" {
+			return nil, p.err("by-reference variables are not supported")
+		}
+		if tok.str == "$" { // $$name and ${...}
+			if p.eatOp("{") {
+				member, err := p.expression(0)
+				if err != nil {
+					return nil, err
+				}
+				return &Expr{Kind: ExprVar, Member: member}, p.expectOp("}")
+			}
+			inner, err := p.primary()
+			if err != nil || inner.Kind != ExprVar {
+				return nil, p.err("a variable name is missing")
+			}
+			return &Expr{Kind: ExprVar, Member: inner}, nil
+		}
 		return nil, p.err(fmt.Sprintf("unexpected `%s`", tok.str))
 	case tokIdent:
 		return p.name(tok.str)
@@ -905,11 +1049,18 @@ func (p *parser) array(end string) (*Expr, error) {
 		return &Expr{Kind: ExprArray, ArrayItems: items}, nil
 	}
 	for {
+		if p.eatOp(",") { // a skipped position of [, $b] = ...
+			items = append(items, ArrayItem{})
+			continue
+		}
+		spread := p.eatOp("...")
 		first, err := p.expression(0)
 		if err != nil {
 			return nil, err
 		}
-		if p.eatOp("=>") {
+		if spread {
+			items = append(items, ArrayItem{Value: &Expr{Kind: ExprSpread, Left: first}})
+		} else if p.eatOp("=>") {
 			val, err := p.expression(0)
 			if err != nil {
 				return nil, err
@@ -938,14 +1089,44 @@ func (p *parser) name(name string) (*Expr, error) {
 		return &Expr{Kind: ExprLit, Lit: BoolVal(false)}, nil
 	case "null":
 		return &Expr{Kind: ExprLit, Lit: NullVal()}, nil
+	case "fn":
+		return p.closureExpression(true)
+	case "function":
+		return p.closureExpression(false)
+	case "static":
+		if p.eatWord("fn") {
+			return p.closureExpression(true)
+		}
+		if p.eatWord("function") {
+			return p.closureExpression(false)
+		}
+	case "new":
+		tok, err := p.next()
+		if err != nil || tok.kind != tokIdent {
+			return nil, p.err("`new` needs a class name")
+		}
+		node := &Expr{Kind: ExprNew, Class: strings.TrimLeft(tok.str, "\\")}
+		if p.eatOp("(") {
+			if node.Args, err = p.arguments(); err != nil {
+				return nil, err
+			}
+		}
+		return node, nil
+	case "match":
+		if p.peekWord("(") {
+			return p.match()
+		}
 	}
 
 	if p.eatOp("::") {
 		tok, err := p.next()
-		if err != nil || tok.kind != tokIdent {
+		if err != nil || (tok.kind != tokIdent && tok.kind != tokVar) {
 			return nil, p.err("a static method name is missing")
 		}
 		class := strings.TrimLeft(name, "\\")
+		if tok.kind == tokVar { // a static property, read from Env.Constants
+			return &Expr{Kind: ExprConstant, Name: class + "::$" + tok.str}, nil
+		}
 		if !p.eatOp("(") {
 			return &Expr{Kind: ExprConstant, Name: class + "::" + tok.str}, nil
 		}
@@ -978,6 +1159,44 @@ func (p *parser) name(name string) (*Expr, error) {
 	return &Expr{Kind: ExprCall, Name: strings.TrimLeft(name, "\\"), Args: args}, nil
 }
 
+// match parses `(subject) { a, b => c, default => d }`.
+func (p *parser) match() (*Expr, error) {
+	subject, err := p.condition()
+	if err != nil {
+		return nil, err
+	}
+	e := &Expr{Kind: ExprMatch, Left: subject}
+	if err := p.expectOp("{"); err != nil {
+		return nil, err
+	}
+	for !p.eatOp("}") {
+		var arm Arm
+		if !p.eatWord("default") {
+			for {
+				cond, err := p.expression(0)
+				if err != nil {
+					return nil, err
+				}
+				arm.Conditions = append(arm.Conditions, cond)
+				if !p.eatOp(",") || p.peekWord("=>") {
+					break
+				}
+			}
+		}
+		if err := p.expectOp("=>"); err != nil {
+			return nil, err
+		}
+		if arm.Result, err = p.expression(0); err != nil {
+			return nil, err
+		}
+		e.Arms = append(e.Arms, arm)
+		if !p.eatOp(",") {
+			return e, p.expectOp("}")
+		}
+	}
+	return e, nil
+}
+
 // ---- evaluation ----
 
 // Eval evaluates the expression in scope and env.
@@ -987,9 +1206,13 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		return e.Lit, nil
 
 	case ExprVar:
-		val, ok := scope[e.Name]
+		name, err := e.variableName(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		val, ok := scope[name]
 		if !ok {
-			return NullVal(), NewError(fmt.Sprintf("Undefined variable $%s", e.Name))
+			return NullVal(), NewError(fmt.Sprintf("Undefined variable $%s", name))
 		}
 		return val, nil
 
@@ -1000,6 +1223,9 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		}
 		if baseVal.IsNull() && e.NullSafe {
 			return NullVal(), nil
+		}
+		if e.Right == nil {
+			return NullVal(), NewError("Cannot use [] for reading")
 		}
 		idxVal, err := e.Right.Eval(scope, env)
 		if err != nil {
@@ -1026,6 +1252,29 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		entries := make([]Entry, 0, len(e.ArrayItems))
 		var nextIndex int64
 		for _, item := range e.ArrayItems {
+			if item.Value == nil {
+				return NullVal(), NewError("Cannot use empty array elements in arrays")
+			}
+			if item.Value.Kind == ExprSpread {
+				spread, err := item.Value.Left.Eval(scope, env)
+				if err != nil {
+					return NullVal(), err
+				}
+				more, ok := entriesOf(spread)
+				if !ok {
+					return NullVal(), NewError("Only arrays can be unpacked")
+				}
+				for _, entry := range more {
+					if entry.Key.IsInt {
+						entry.Key = IntKey(nextIndex)
+						nextIndex++
+						entries = append(entries, entry)
+					} else {
+						entries = setEntry(entries, entry.Key, entry.Val)
+					}
+				}
+				continue
+			}
 			val, err := item.Value.Eval(scope, env)
 			if err != nil {
 				return NullVal(), err
@@ -1175,14 +1424,21 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		if err != nil {
 			return NullVal(), err
 		}
-		return callFunction(e.Name, vals, env)
+		return callFunction(imported(env, "function", e.Name, env.Functions), vals, env)
 
 	case ExprStaticCall:
 		vals, err := evalAll(e.Args, scope, env)
 		if err != nil {
 			return NullVal(), err
 		}
-		return callStatic(e.Class, e.Method, vals, env)
+		if e.Left == nil {
+			return callStatic(e.Class, e.Method, vals, env)
+		}
+		on, err := e.Left.Eval(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		return staticOn(on, e.Method, vals, env)
 
 	case ExprMethod:
 		return callMethod(e, scope, env)
@@ -1195,9 +1451,13 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		if base.IsNull() && e.NullSafe {
 			return NullVal(), nil
 		}
-		v, _, ok := property(base, e.Name)
+		name, err := e.memberName(e.Name, scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		v, _, ok := property(base, name)
 		if !ok {
-			return NullVal(), NewError(fmt.Sprintf("Attempt to read property %q on %s", e.Name, typeName(base)))
+			return NullVal(), NewError(fmt.Sprintf("Attempt to read property %q on %s", name, typeName(base)))
 		}
 		return v, nil
 
@@ -1237,44 +1497,139 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		return arithmetic("*", v, IntVal(-1))
 
 	case ExprAssign:
-		old, exists := scope[e.Name]
-		if e.Op == "??=" && exists && !old.IsNull() {
-			return old, nil
-		}
-		v, err := e.Right.Eval(scope, env)
-		if err != nil {
-			return NullVal(), err
-		}
-		switch e.Op {
-		case "=", "??=":
-		case ".=":
-			parts, err := stringArgs([]Val{old, v}, 2)
+		if e.Left.Kind == ExprArray || e.Left.Kind == ExprCall { // [$a, $b] = ...
+			v, err := e.Right.Eval(scope, env)
 			if err != nil {
 				return NullVal(), err
 			}
-			v = StrVal(parts[0] + parts[1])
-		default:
-			if v, err = arithmetic(strings.TrimSuffix(e.Op, "="), old, v); err != nil {
+			return v, assignList(e.Left, scope, env, v)
+		}
+		return assign(e.Left, scope, env, func(old Val, exists bool) (Val, error) {
+			if e.Op == "??=" && exists && !old.IsNull() {
+				return old, nil
+			}
+			v, err := e.Right.Eval(scope, env)
+			if err != nil {
 				return NullVal(), err
 			}
-		}
-		scope[e.Name] = v
-		return v, nil
+			switch e.Op {
+			case "=", "??=":
+				return v, nil
+			case ".=":
+				parts, err := stringArgs([]Val{old, v}, 2)
+				if err != nil {
+					return NullVal(), err
+				}
+				return StrVal(parts[0] + parts[1]), nil
+			}
+			return arithmetic(strings.TrimSuffix(e.Op, "="), old, v)
+		})
 
 	case ExprStep:
-		old, ok := scope[e.Name]
-		if !ok {
-			return NullVal(), NewError(fmt.Sprintf("Undefined variable $%s", e.Name))
-		}
-		v, err := arithmetic(e.Op[:1], old, IntVal(1))
+		var before Val
+		after, err := assign(e.Left, scope, env, func(old Val, exists bool) (Val, error) {
+			if !exists && e.Left.Kind == ExprVar {
+				return NullVal(), NewError(fmt.Sprintf("Undefined variable $%s", e.Name))
+			}
+			before = old
+			return arithmetic(e.Op[:1], old, IntVal(1))
+		})
 		if err != nil {
 			return NullVal(), err
 		}
-		scope[e.Name] = v
 		if e.Strict { // prefix form returns the new value
-			return v, nil
+			return after, nil
 		}
-		return old, nil
+		return before, nil
+
+	case ExprInvoke:
+		target, err := e.Left.Eval(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		if target.IsNull() && e.NullSafe {
+			return NullVal(), nil
+		}
+		vals, err := evalAll(e.Args, scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		return invoke(target, vals, env)
+
+	case ExprClosure:
+		captured := scope
+		if e.Captures != nil {
+			captured = Scope{}
+			for _, name := range e.Captures {
+				captured[name] = scope[name]
+			}
+		} else if e.Left == nil {
+			captured = Scope{}
+		}
+		if env.calls == nil {
+			env.calls = new(int)
+		}
+		return ObjectVal(&closure{expr: e, captured: maps.Clone(captured), env: env}), nil
+
+	case ExprInstanceOf:
+		v, ok, err := e.Left.evalQuiet(scope, env)
+		if err != nil || !ok {
+			return BoolVal(false), err
+		}
+		class := env.className(e.Class)
+		if e.Right != nil {
+			name, err := e.Right.Eval(scope, env)
+			if err != nil {
+				return NullVal(), err
+			}
+			if class, err = name.ToPHPString(); err != nil {
+				return NullVal(), err
+			}
+		}
+		return instanceOf(v, class)
+
+	case ExprNew:
+		vals, err := evalAll(e.Args, scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		return construct(env.className(e.Class), vals, env)
+
+	case ExprSilence:
+		v, ok, err := e.Left.evalQuiet(scope, env)
+		if err != nil || !ok {
+			return NullVal(), err
+		}
+		return v, nil
+
+	case ExprMatch:
+		subject, err := e.Left.Eval(scope, env)
+		if err != nil {
+			return NullVal(), err
+		}
+		var fallback *Expr
+		for _, arm := range e.Arms {
+			if arm.Conditions == nil {
+				fallback = arm.Result
+				continue
+			}
+			for _, cond := range arm.Conditions {
+				v, err := cond.Eval(scope, env)
+				if err != nil {
+					return NullVal(), err
+				}
+				if subject.StrictEq(v) {
+					return arm.Result.Eval(scope, env)
+				}
+			}
+		}
+		if fallback != nil {
+			return fallback.Eval(scope, env)
+		}
+		return NullVal(), NewError("Unhandled match case")
+
+	case ExprSpread:
+		return NullVal(), NewError("Cannot unpack here")
 
 	case ExprConstant:
 		if class, name, ok := strings.Cut(e.Name, "::"); ok {
@@ -1288,10 +1643,11 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 				}
 			}
 		}
-		if v, ok := env.Constants[e.Name]; ok {
+		constant := imported(env, "const", e.Name, env.Constants)
+		if v, ok := env.Constants[constant]; ok {
 			return v, nil
 		}
-		if n, ok := builtinConstants[e.Name]; ok {
+		if n, ok := builtinConstants[constant]; ok {
 			return IntVal(n), nil
 		}
 		return NullVal(), NewError(fmt.Sprintf("Undefined constant \"%s\"", e.Name))
@@ -1318,14 +1674,22 @@ func (e *Expr) evalQuiet(scope Scope, env Env) (Val, bool, error) {
 		if err != nil || !ok {
 			return NullVal(), false, err
 		}
-		v, found, _ := property(base, e.Name)
+		name, err := e.memberName(e.Name, scope, env)
+		if err != nil {
+			return NullVal(), false, err
+		}
+		v, found, _ := property(base, name)
 		return v, found, nil
 	case ExprVar:
-		val, ok := scope[e.Name]
+		name, err := e.variableName(scope, env)
+		if err != nil {
+			return NullVal(), false, err
+		}
+		val, ok := scope[name]
 		return val, ok, nil
 	case ExprIndex:
 		baseVal, ok, err := e.Left.evalQuiet(scope, env)
-		if err != nil || !ok {
+		if err != nil || !ok || e.Right == nil {
 			return NullVal(), false, err
 		}
 		idxVal, err := e.Right.Eval(scope, env)
@@ -1374,6 +1738,8 @@ func castValue(cast CastKind, v Val) (Val, error) {
 	switch cast {
 	case CastBool:
 		return BoolVal(v.IsTruthy()), nil
+	case CastObject:
+		return v, nil // arrays are already read like objects
 	case CastString:
 		s, err := v.ToPHPString()
 		if err != nil {
@@ -1492,15 +1858,141 @@ func arrayValues(array Val) []Val {
 }
 
 func evalAll(args []*Expr, scope Scope, env Env) ([]Val, error) {
-	vals := make([]Val, len(args))
-	for i, arg := range args {
+	vals := make([]Val, 0, len(args))
+	for _, arg := range args {
+		if arg.Kind == ExprSpread {
+			v, err := arg.Left.Eval(scope, env)
+			if err != nil {
+				return nil, err
+			}
+			entries, ok := entriesOf(v)
+			if !ok {
+				return nil, NewError("Only arrays can be unpacked")
+			}
+			vals = append(vals, arrayValues(ArrayVal(entries))...)
+			continue
+		}
 		v, err := arg.Eval(scope, env)
 		if err != nil {
 			return nil, err
 		}
-		vals[i] = v
+		vals = append(vals, v)
 	}
 	return vals, nil
+}
+
+// assignList is `[$a, 'k' => $b] = value` and `list($a, $b) = value`.
+func assignList(pattern *Expr, scope Scope, env Env, value Val) error {
+	items := pattern.ArrayItems
+	if pattern.Kind == ExprCall {
+		items = make([]ArrayItem, len(pattern.Args))
+		for i, arg := range pattern.Args {
+			items[i] = ArrayItem{Value: arg}
+		}
+	}
+	for i, item := range items {
+		if item.Value == nil {
+			continue
+		}
+		key := IntKey(int64(i))
+		if item.Key != nil {
+			k, err := item.Key.Eval(scope, env)
+			if err != nil {
+				return err
+			}
+			if key, err = KeyFromVal(k); err != nil {
+				return err
+			}
+		}
+		element, ok := value.Get(key)
+		if !ok {
+			return NewError("Undefined array key " + quoteKey(key))
+		}
+		if item.Value.Kind == ExprArray {
+			if err := assignList(item.Value, scope, env, element); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := assign(item.Value, scope, env, func(Val, bool) (Val, error) { return element, nil }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Classed is implemented by objects that know which classes they are, for
+// instanceof.
+type Classed interface {
+	InstanceOf(class string) bool
+}
+
+func instanceOf(v Val, class string) (Val, error) {
+	short := class[strings.LastIndex(class, "\\")+1:]
+	switch v.Kind {
+	case KindObject:
+		if c, ok := v.Obj.(Classed); ok {
+			return BoolVal(c.InstanceOf(class)), nil
+		}
+		if _, ok := v.Obj.(*closure); ok {
+			return BoolVal(short == "Closure"), nil
+		}
+		return NullVal(), NewError(fmt.Sprintf("instanceof %s: the value does not implement Classed", class))
+	case KindDate:
+		return BoolVal(short == "Carbon" || short == "CarbonInterface" || short == "DateTime" || short == "DateTimeInterface"), nil
+	}
+	return BoolVal(false), nil
+}
+
+// Named is implemented by objects that have a class name, for $object::class.
+type Named interface {
+	ClassName() string
+}
+
+// staticOn is $value::method(...) and $value::class.
+func staticOn(on Val, method string, args []Val, env Env) (Val, error) {
+	class := strings.EqualFold(method, "class")
+	switch on.Kind {
+	case KindStr:
+		if class {
+			return on, nil
+		}
+		return callStatic(on.Str, method, args, env)
+	case KindObject:
+		if class {
+			if n, ok := on.Obj.(Named); ok {
+				return StrVal(n.ClassName()), nil
+			}
+			return NullVal(), NewError("::class: the value does not implement Named")
+		}
+		if m, ok := on.Obj.(Methods); ok {
+			return m.Call(method, args)
+		}
+	}
+	return NullVal(), NewError(fmt.Sprintf("Cannot call %s::%s on %s", typeName(on), method, typeName(on)))
+}
+
+func construct(class string, args []Val, env Env) (Val, error) {
+	short := class[strings.LastIndex(class, "\\")+1:]
+	for _, key := range []string{class + "::__construct", short + "::__construct"} {
+		if fn, ok := env.Statics[key]; ok {
+			return fn(args)
+		}
+	}
+	switch short {
+	case "Carbon":
+		return parseCarbon(args, env)
+	case "HtmlString":
+		text := ""
+		if len(args) > 0 {
+			var err error
+			if text, err = args[0].ToPHPString(); err != nil {
+				return NullVal(), err
+			}
+		}
+		return HTMLVal(text), nil
+	}
+	return NullVal(), NewError(fmt.Sprintf("Class \"%s\" not found: register %s::__construct in Env.Statics", class, short))
 }
 
 func callFunction(name string, vals []Val, env Env) (Val, error) {
@@ -1527,8 +2019,16 @@ func callFunction(name string, vals []Val, env Env) (Val, error) {
 		if len(vals) == 1 {
 			return translate(env, vals[0])
 		}
-		if len(vals) == 2 && vals[1].Kind == KindArray {
-			return translateArgs(env, vals[0], arrayValues(vals[1]))
+		if len(vals) >= 2 && vals[1].Kind == KindArray {
+			if isList(vals[1].Array) { // printf-style arguments
+				return translateArgs(env, vals[0], arrayValues(vals[1]))
+			}
+			line, err := translate(env, vals[0])
+			if err != nil {
+				return NullVal(), err
+			}
+			text, err := replacePlaceholders(line.Str, vals[1].Array)
+			return StrVal(text), err
 		}
 
 	case "preg_replace":
@@ -1677,7 +2177,10 @@ func callMethod(e *Expr, scope Scope, env Env) (Val, error) {
 	if tv.IsNull() && e.NullSafe {
 		return NullVal(), nil
 	}
-	method := e.Method
+	method, err := e.memberName(e.Method, scope, env)
+	if err != nil {
+		return NullVal(), err
+	}
 	vals, err := evalAll(e.Args, scope, env)
 	if err != nil {
 		return NullVal(), err
@@ -1689,7 +2192,7 @@ func callMethod(e *Expr, scope Scope, env Env) (Val, error) {
 		}
 		return NullVal(), NewError(fmt.Sprintf("Call to undefined method %s()", method))
 	case KindArray:
-		return arrayMethod(tv, method, vals)
+		return arrayMethod(tv, method, vals, env)
 	case KindDate:
 	default:
 		return NullVal(), NewError(fmt.Sprintf("Call to a member function %s() on %s", method, typeName(tv)))

@@ -1,0 +1,133 @@
+{
+    "component attributes": {
+        "views": {
+            "main": "@php $label = 'Tom & \"Jerry\"'; $count = 3; @endphp\n<x-box class=\"wide\" id=\"a1\" :title=\"$label\" :count=\"$count\" disabled>Body</x-box>\n<x-box :$label ::class=\"{ on: open }\" style=\"color: red\" data-x=\"{{ $label }}\" />",
+            "components.box": "<div {{ $attributes->merge(['class' => 'box', 'style' => 'margin: 0', 'role' => 'note & more']) }}>{{ $slot }}</div>"
+        },
+        "want": "<div class=\"box wide\" style=\"margin: 0\" role=\"note &amp; more\" id=\"a1\" title=\"Tom &amp; &quot;Jerry&quot;\" count=\"3\" disabled=\"disabled\">Body</div><div class=\"box\" style=\"margin: 0; color: red;\" role=\"note &amp; more\" label=\"Tom &amp; &quot;Jerry&quot;\" :class=\"{ on: open }\" data-x=\"Tom &amp; &quot;Jerry&quot;\"></div>"
+    },
+    "component variables and bag methods": {
+        "views": {
+            "main": "<x-box type=\"warning\" wire:model=\"name\" x-data data-id=\"7\" :open=\"true\" :closed=\"false\" :missing=\"null\" />",
+            "components.box": "<p {{ $attributes }}></p>\n<p {{ $attributes->only(['type', 'data-id']) }}></p>\n<p {{ $attributes->except(['type', 'x-data']) }}></p>\n<p {{ $attributes->whereStartsWith('wire:') }}></p>\n<p {{ $attributes->whereDoesntStartWith('data-') }}></p>\n<p {{ $attributes->filter(fn ($value, $key) => $key == 'type') }}></p>\n{{ $attributes->get('type') }} {{ $attributes->get('nope', 'none') }} @if($attributes->has('type'))has @endif\n{{ $type }} {{ $attributes['data-id'] }} {{ $attributes['nope'] ?? 'dflt' }}\n<p {{ $attributes->class(['active' => $open, 'hidden' => $closed, 'p-1']) }}></p>\n<p {{ $attributes(['class' => 'invoked']) }}></p>"
+        },
+        "want": "<p type=\"warning\" wire:model=\"name\" x-data=\"\" data-id=\"7\" open=\"open\"></p>\n<p type=\"warning\" data-id=\"7\"></p>\n<p wire:model=\"name\" data-id=\"7\" open=\"open\"></p>\n<p wire:model=\"name\"></p>\n<p type=\"warning\" wire:model=\"name\" x-data=\"\" open=\"open\"></p>\n<p type=\"warning\"></p>\nwarning none has warning 7 dflt\n<p class=\"active p-1\" type=\"warning\" wire:model=\"name\" x-data=\"\" data-id=\"7\" open=\"open\"></p>\n<p class=\"invoked\" type=\"warning\" wire:model=\"name\" x-data=\"\" data-id=\"7\" open=\"open\"></p>"
+    },
+    "props": {
+        "views": {
+            "main": "<x-alert type=\"error\" message=\"Saved\" class=\"mb-4\" dismiss-label=\"Close\" />\n<x-alert :message=\"'<b>'\" />",
+            "components.alert": "@props(['type' => 'info', 'message', 'dismissLabel' => 'OK'])\n<div {{ $attributes->merge(['class' => 'alert alert-'.$type]) }}>{{ $message }} <button>{{ $dismissLabel }}</button></div>\n@php echo isset($class) ? 'class is set' : 'class is not set'; @endphp"
+        },
+        "want": "<div class=\"alert alert-error mb-4\">Saved <button>Close</button></div>\nclass is not set<div class=\"alert alert-info\">&lt;b&gt; <button>OK</button></div>\nclass is not set"
+    },
+    "named slots": {
+        "views": {
+            "main": "@php $heading = 'Dynamic'; @endphp\n<x-card>\n    <x-slot name=\"title\">Named <b>title</b></x-slot>\n    <x-slot:footer class=\"muted\" :data-n=\"1 + 1\">\n        Footer text\n    </x-slot>\n    <x-slot:side-bar>Side</x-slot:side-bar>\n    Default {{ $heading }}\n</x-card>\n<x-card><!-- only a comment --></x-card>",
+            "components.card": "<div class=\"card\">\n@isset($title)<h1>{{ $title }}</h1>@endisset\n<main>{{ $slot }}</main>\n@if(isset($footer))<footer {{ $footer->attributes->class(['foot']) }}>{{ $footer }}</footer>@endif\n{{ $sideBar ?? 'no side' }}\n<p>{{ $slot->isEmpty() ? 'empty' : 'filled' }} {{ $slot->isNotEmpty() ? 'y' : 'n' }} {{ $slot->hasActualContent() ? 'actual' : 'none' }}</p>\n</div>"
+        },
+        "want": "<div class=\"card\">\n<h1>Named <b>title</b></h1><main>Default Dynamic</main>\n<footer class=\"foot muted\" data-n=\"2\">Footer text</footer>Side\n<p>filled y actual</p>\n</div><div class=\"card\">\n<main><!-- only a comment --></main>\nno side\n<p>filled y none</p>\n</div>"
+    },
+    "aware and nested components": {
+        "views": {
+            "main": "<x-menu color=\"purple\"><x-menu.item>One</x-menu.item><x-menu.item color=\"red\">Two</x-menu.item></x-menu>\n<x-menu><x-menu.item>Three</x-menu.item></x-menu>",
+            "components.menu.index": "@props(['color' => 'gray'])\n<ul {{ $attributes->merge(['class' => 'bg-'.$color]) }}>{{ $slot }}</ul>",
+            "components.menu.item": "@aware(['color' => 'gray'])\n<li {{ $attributes->merge(['class' => 'text-'.$color]) }}>{{ $slot }}</li>"
+        },
+        "want": "<ul class=\"bg-purple\"><li class=\"text-purple\">One</li><li class=\"text-red\" color=\"red\">Two</li></ul><ul class=\"bg-gray\"><li class=\"text-gray\">Three</li></ul>"
+    },
+    "forwarding, dynamic and folder components": {
+        "views": {
+            "main": "<x-outer class=\"a\" size=\"lg\" />\n@php $which = 'forms.input'; @endphp\n<x-dynamic-component :component=\"$which\" name=\"email\" class=\"mt-2\" />\n<x-card />\n<x-forms.input @class(['x', 'y' => false, 'z' => true]) @style(['color: red', 'display: none' => false]) />",
+            "components.outer": "<x-inner {{ $attributes->merge(['class' => 'b']) }} />",
+            "components.inner": "<i {{ $attributes->merge(['class' => 'c']) }}>{{ $size }}</i>",
+            "components.forms.input": "<input {{ $attributes }}>",
+            "components.card.card": "<section>card</section>"
+        },
+        "want": "<i class=\"c b a\" size=\"lg\">lg</i><input name=\"email\" class=\"mt-2\"><section>card</section><input class=\"x z\" style=\"color: red;\">"
+    },
+    "whitespace around components and slots": {
+        "views": {
+            "main": "a<x-w />\nb <x-w></x-w> c\n<x-w>\n    first\n    <x-slot:note>note</x-slot:note>\n    second<x-slot name=\"other\">o</x-slot>\n    third\n</x-w>\nd",
+            "components.w": "[{{ $slot }}|{{ $note ?? '' }}|{{ $other ?? '' }}]"
+        },
+        "want": "a[||]b [||] c\n[first\n         second     third|note|o]d"
+    },
+    "comments": {
+        "views": {
+            "main": "<ul>\n    {{-- a comment on its own line --}}\n    @if(true) {{-- after a directive --}}\n    <li>a</li>{{-- inline --}}\n    @endif{{-- touching --}}\n    <x-w {{-- inside a tag --}} />\n    @php\n        $x = '{{-- kept in php --}}';\n    @endphp\n    {{ $x }}\n    @verbatim{{-- kept verbatim --}}@endverbatim\n</ul>",
+            "components.w": "<li>w</li>"
+        },
+        "want": "<ul>\n    \n     \n    <li>a</li>\n        <li>w</li>        {{-- kept in php --}}\n    {{-- kept verbatim --}}\n</ul>"
+    },
+    "component directive": {
+        "views": {
+            "main": "@php $outside = 'x'; @endphp\n@component('panel', ['kind' => 'danger'])\n    @slot('title')\n        Careful\n    @endslot\n    @slot('note', 'a <note>')\n    Something went <i>wrong</i>.\n@endcomponent",
+            "panel": "<div class=\"{{ $kind }}\"><h2>{{ $title }}</h2>{{ $slot }} {{ $note }} {{ isset($outside) ? 'sees outside' : 'isolated' }}</div>"
+        },
+        "want": "<div class=\"danger\"><h2>Careful</h2>Something went <i>wrong</i>. a &lt;note&gt; isolated</div>"
+    },
+    "switch while each": {
+        "views": {
+            "main": "@foreach([1, 2, 3, 'x'] as $n)\n@switch($n)\n    @case(1)\n        one\n        @break\n    @case(2)\n    @case(3)\n        few\n        @break\n    @default\n        other\n@endswitch\n@endforeach\n@php $i = 0; @endphp\n@while($i < 3)\n{{ $i++ }}\n@endwhile\n@each('row', ['a' => 'A', 'b' => 'B'], 'item', 'none')\n@each('row', [], 'item', 'none')\n@each('row', [], 'item', 'raw|Nothing <here>')",
+            "row": "<li>{{ $key }}={{ $item }}</li>",
+            "none": "<li>empty</li>"
+        },
+        "want": "one\n                    few\n                few\n                other\n0\n1\n2\n<li>a=A</li><li>b=B</li><li>empty</li>Nothing <here>"
+    },
+    "includes": {
+        "views": {
+            "main": "@php $who = 'parent'; @endphp\n@includeFirst(['missing', 'part'], ['extra' => 1])\n@includeIsolated('part', ['extra' => 2])",
+            "part": "<p>{{ $extra }} {{ $who ?? 'nobody' }}</p>"
+        },
+        "want": "<p>1 parent</p><p>2 nobody</p>"
+    },
+    "errors, environment and attributes": {
+        "views": {
+            "main": "@error('title') <span>{{ $message }}</span> @enderror\n@error('body') bad @else fine @enderror\n@error('title', 'login') bad @else no login errors @enderror\n@production live @endproduction\n@env('local') local @elseenv('production') prod @else other @endenv\n@env(['staging', 'production']) listed @endenv\n<p @style(['color: red', 'font-weight: bold' => true, 'x: y' => false])></p>\n<p x=\"@bool(1 > 0)\" y=\"@bool(0)\"></p>"
+        },
+        "want": "<span>The title is required.</span>  fine  no login errors  live  other  listed <p style=\"color: red; font-weight: bold;\"></p>\n<p x=\"true\" y=\"false\"></p>"
+    },
+    "stacks and sections": {
+        "views": {
+            "main": "@extends('layout')\n@section('title', 'Hi')\n@section('blank')\n@endsection\n@section('side')\nside content\n@endsection\n@pushIf(true, 'js')\n<script>a</script>\n@endPushIf\n@pushIf(false, 'js')\n<script>b</script>\n@elsePushIf(false, 'js')\n<script>c</script>\n@elsePush('js')\n<script>d</script>\n@endPushIf",
+            "layout": "@hasSection('title') <h1>@yield('title')</h1> @endif\n@hasSection('blank') blank has content @else blank is empty @endif\n@sectionMissing('nav') default nav @endif\n@hasStack('js') has scripts @endif\n@hasStack('css') has css @else no css @endif\n@fragment('list')\n<ul></ul>\n@endfragment\n@stack('js')"
+        },
+        "want": "<h1>Hi</h1>  blank is empty  default nav  has scripts  no css <ul></ul>\n<script>a</script>\n<script>d</script>\n"
+    },
+    "translation": {
+        "views": {
+            "main": "{{ __('Hello :name, you are :Name and :NAME', ['name' => 'ada']) }}\n{{ trans_choice('{0} No apples|{1} One apple|[2,*] :count apples', 0) }}\n{{ trans_choice('{0} No apples|{1} One apple|[2,*] :count apples', 1) }}\n{{ trans_choice('{0} No apples|{1} One apple|[2,*] :count apples', 7) }}\n{{ trans_choice('one file|many files', 1) }} / {{ trans_choice('one file|:count files', 4) }}\n@choice('[1,19] some by :who|[20,*] lots by :who', 25, ['who' => 'Bo'])\n@lang('Welcome, :name', ['name' => '<x>'])"
+        },
+        "want": "Hello ada, you are Ada and ADA\nNo apples\nOne apple\n7 apples\none file / 4 files\nlots by BoWelcome, <x>"
+    },
+    "js": {
+        "views": {
+            "main": "@php $data = ['a' => '<b>', 'q' => \"it's \\\"x\\\" & y\", 'n' => 1.5]; @endphp\n<script>\nlet a = @js($data);\nlet b = {{ Js::from('plain <text>') }};\nlet c = @js([]), d = @js(true), e = @js(null), f = @js(3), g = {{ Illuminate\\Support\\Js::from([1, 2]) }};\n</script>"
+        },
+        "want": "<script>\nlet a = JSON.parse('{\\u0022a\\u0022:\\u0022\\\\u003Cb\\\\u003E\\u0022,\\u0022q\\u0022:\\u0022it\\\\u0027s \\\\u0022x\\\\u0022 \\\\u0026 y\\u0022,\\u0022n\\u0022:1.5}');\nlet b = 'plain \\u003Ctext\\u003E';\nlet c = [], d = true, e = null, f = 3, g = JSON.parse('[1,2]');\n</script>"
+    },
+    "use and strings": {
+        "views": {
+            "main": "@use('Illuminate\\Support\\Str')\n@use('Illuminate\\Support\\Arr', 'A')\n{{ Str::camel('foo_bar-baz qux') }} {{ Str::studly('foo_bar') }} {{ Str::kebab('fooBarBaz') }} {{ Str::snake('FooBar Baz') }} {{ Str::title('a NICE title') }}\n{{ implode(',', A::wrap('x')) }} {{ count(A::wrap(null)) }} {{ A::get(['a' => ['b' => 'c']], 'a.b') }} {{ A::toCssClasses(['p', 'q' => false, 'r' => true]) }}\n{{ data_get(['u' => ['name' => 'Ada']], 'u.name') }} {{ data_get([], 'x', 'fallback') }}\n{{ blank('  ') ? 'blank' : 'filled' }} {{ filled(0) ? 'filled' : 'blank' }} {{ optional(null)->name ?? 'none' }}"
+        },
+        "want": "fooBarBazQux FooBar foo-bar-baz foo_bar_baz A Nice Title\nx 0 c p r\nAda fallback\nblank filled none"
+    },
+    "php control structures": {
+        "views": {
+            "main": "@php\n    $out = [];\n    foreach (['a' => 1, 'b' => 2, 'c' => 3] as $k => $v) {\n        if ($v == 2) {\n            continue;\n        } elseif ($v > 2) {\n            $out[] = strtoupper($k);\n        } else {\n            $out[$k] = $v;\n        }\n    }\n    for ($i = 0, $total = 0; $i < 5; $i++) $total += $i;\n    while (true) { $total++; if ($total >= 15) break; }\n    switch ($total) { case 15: $word = 'fifteen'; break; default: $word = 'other'; }\n    if ($total > 1):\n        $alt = 'yes';\n    else:\n        $alt = 'no';\n    endif;\n    $nested = [];\n    $nested['x']['y'] = 'z';\n    $nested['x']['list'][] = 1;\n    $nested['x']['list'][] = 2;\n    $nested['x']['n'] ??= 5;\n    unset($nested['x']['y']);\n    [$first, , $third] = [1, 2, 3];\n    ['k' => $keyed] = ['k' => 'K'];\n    $spread = [0, ...[1, 2], 'z' => 9];\n    $var = 'dynamic'; $$var = 'made'; $field = 'name'; $row = (object) ['name' => 'Row'];\n    $counter = ['n' => 0]; $counter['n']++;\n@endphp\n{{ implode(' ', array_keys($out)) }} {{ $total }} {{ $word }} {{ $alt }}\n{{ json_encode($nested) }} {{ $first }}{{ $third }}{{ $keyed }} {{ json_encode($spread) }}\n{{ $dynamic }} {{ ${'dyn'.'amic'} }} {{ $row->$field }} {{ $row->{'na'.'me'} }} {{ $counter['n'] }}\n{{ @$nothing['here'] }}"
+        },
+        "want": "a 0 15 fifteen yes\n{&quot;x&quot;:{&quot;list&quot;:[1,2],&quot;n&quot;:5}} 13K {&quot;0&quot;:0,&quot;1&quot;:1,&quot;2&quot;:2,&quot;z&quot;:9}\nmade made Row Row 1\n"
+    },
+    "closures and match": {
+        "views": {
+            "main": "@php\n    $suffix = '!';\n    $shout = fn (string $s) => strtoupper($s).$suffix;\n    $join = function ($sep = '-', ...$parts) use ($suffix): string {\n        $out = '';\n        foreach ($parts as $i => $part) { $out .= ($i ? $sep : '').$part; }\n        return $out.$suffix;\n    };\n    $kind = fn ($n) => match (true) { $n < 0 => 'negative', $n === 0 => 'zero', default => 'positive' };\n    $code = match ('b') { 'a', 'b' => 1, 'c' => 2 };\n@endphp\n{{ $shout('hi') }} {{ $join('+', 'a', 'b') }} {{ $join() }} {{ $kind(-1) }} {{ $kind(0) }} {{ $kind(5) }} {{ $code }}\n{{ implode(',', array_map(fn ($x) => $x * 2, [1, 2, 3])) }} {{ implode(',', array_filter([0, 1, '', 2])) }} {{ implode(',', array_filter([1, 2, 3, 4], fn ($x) => $x % 2 == 0)) }}\n{{ new Illuminate\\Support\\HtmlString('<em>raw</em>') }}"
+        },
+        "want": "HI! a+b! ! negative zero positive 1\n2,4,6 1,2 2,4\n<em>raw</em>"
+    },
+    "collections": {
+        "views": {
+            "main": "@php\n    $users = collect([\n        ['name' => 'Cy', 'age' => 30, 'team' => 'red', 'active' => true],\n        ['name' => 'Al', 'age' => 25, 'team' => 'blue', 'active' => false],\n        ['name' => 'Bo', 'age' => 41, 'team' => 'red', 'active' => true],\n    ]);\n@endphp\n{{ $users->count() }} {{ $users->sum('age') }} {{ $users->max('age') }} {{ $users->min('age') }} {{ $users->avg('age') }}\n{{ $users->pluck('name')->join(', ', ' and ') }}\n{{ $users->sortBy('name')->pluck('name')->implode(',') }} {{ $users->sortByDesc('age')->first()['name'] }}\n{{ $users->where('team', 'red')->count() }} {{ $users->where('age', '>', 26)->pluck('name')->implode(',') }} {{ $users->firstWhere('name', 'Al')['age'] }}\n{{ $users->filter(fn ($u) => $u['active'])->map(fn ($u) => strtoupper($u['name']))->values()->implode('|') }}\n{{ $users->reject(fn ($u) => $u['active'])->count() }} {{ $users->map(fn ($u) => $u['age'] + 1)->implode(',') }}\n@foreach($users->groupBy('team') as $team => $members){{ $team }}:{{ $members->count() }};@endforeach\n{{ $users->keyBy('name')->keys()->implode(',') }} {{ $users->pluck('team')->unique()->implode(',') }}\n{{ $users->pluck('name')->reverse()->implode(',') }} {{ $users->take(2)->count() }} {{ $users->take(-1)->first()['name'] }} {{ $users->skip(1)->count() }}\n{{ $users->contains('name', 'Bo') ? 'yes' : 'no' }} {{ $users->pluck('age')->contains(25) ? 'yes' : 'no' }} {{ $users->contains(fn ($u) => $u['age'] > 99) ? 'yes' : 'no' }}\n@foreach($users->pluck('name')->chunk(2) as $chunk)[{{ $chunk->implode(' ') }}]@endforeach\n{{ collect([3, 1, 2])->sort()->values()->implode('') }} {{ collect(['a' => 1])->merge(['b' => 2])->keys()->implode('') }}\n{{ collect([1, 2])->first(fn ($n) => $n > 1) }} {{ collect([])->first() ?? 'none' }} {{ collect([1, 2, 3])->last() }}\n{{ collect(['a' => 1, 'b' => 2, 'c' => 3])->only(['a', 'c'])->implode(',') }} {{ collect(['a' => 1, 'b' => 2])->except('a')->implode(',') }}"
+        },
+        "want": "3 96 41 25 32\nCy, Al and Bo\nAl,Bo,Cy Bo\n2 Cy,Bo 25\nCY|BO\n1 31,26,42\nred:2;blue:1;Cy,Al,Bo red,blue\nBo,Al,Cy 2 Bo 2\nyes yes no\n[Cy Al][Bo]123 ab\n2 none 3\n1,3 2"
+    }
+}

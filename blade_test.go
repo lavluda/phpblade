@@ -91,7 +91,7 @@ func TestCarbonRegexAndFunctions(t *testing.T) {
 
 func TestRejectsUnsupportedDirectiveAndUndefinedVariable(t *testing.T) {
 	r := newRenderer(blade.MapViews{
-		"bad_dir": `@switch($x) @endswitch`,
+		"bad_dir": `@vite($x)`,
 		"bad_var": `{{ $missing }}`,
 	})
 	if _, err := r.Render("bad_dir", blade.Scope{}); err == nil || !strings.Contains(err.Error(), "not supported") {

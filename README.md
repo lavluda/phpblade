@@ -18,22 +18,35 @@ Import it as `blade "github.com/lavluda/phpblade"`.
 - Layouts: `@extends`, `@section` (block or `@section('name', $value)`), `@endsection`,
   `@stop`, `@show`, `@overwrite`, `@append`, `@parent`, `@yield` (with a default),
   `@hasSection`, `@sectionMissing`, `@push`, `@prepend`, `@pushOnce`, `@prependOnce`,
-  `@once`, `@stack`
-- `@include`, `@includeIf`, `@includeWhen`, `@includeUnless`, anonymous components
-  (`<x-name />`, attributes and the default `$slot`; the view is `components.name`)
-- `@if`, `@unless`, `@isset`, `@empty`, `@foreach`, `@forelse` (also
-  `as [$a, $b]`), `@for`, `$loop`, `@break`, `@continue`
-- `@csrf`, `@method`, `@lang`, `@json`, `@class`, `@checked`, `@selected`, `@disabled`,
-  `@readonly`, `@required`, `@inject`
-- `@php`, `<?php ?>` and `<?= ?>` with expressions, assignments, `echo` and `use`
-  (no PHP control structures)
-- PHP expressions: operators, string interpolation, arrays, casts, `isset`, `empty`,
-  properties and methods (`->`, `?->`), static calls
-- Common PHP string, array, number, date and JSON functions, `_i()` and `__()` through a
-  `Translator` you provide, and a few `Str`, `Arr`, `Carbon` and `View` calls
+  `@pushIf`, `@elsePushIf`, `@elsePush`, `@once`, `@stack`, `@hasStack`, `@fragment`
+- `@include`, `@includeIf`, `@includeWhen`, `@includeUnless`, `@includeFirst`,
+  `@includeIsolated`, `@each`
+- Components: `<x-name>` from `components.name` (also `name/index` and `name/name`),
+  `$attributes` (`merge`, `class`, `style`, `only`, `except`, `filter`, `get`, `has`,
+  ...), `@props`, `@aware`, `$slot` and named slots (`<x-slot:title>`),
+  `<x-dynamic-component>`, `{{ $attributes }}`, `:$name`, `@class` and `@style` in a tag,
+  `@component` and `@slot`, and class based components through `Env.Components`
+- Control: `@if`, `@unless`, `@isset`, `@empty`, `@switch`, `@foreach`, `@forelse`
+  (also `as [$a, $b]`), `@for`, `@while`, `$loop`, `@break`, `@continue`
+- `@auth`, `@guest`, `@can`, `@cannot`, `@canany`, `@env`, `@production`, `@session`,
+  `@context`, `@error` (see below for what your program provides)
+- `@csrf`, `@method`, `@lang`, `@choice`, `@json`, `@js`, `@class`, `@style`, `@checked`,
+  `@selected`, `@disabled`, `@readonly`, `@required`, `@bool`, `@inject`, `@use`
+- `@php`, `<?php ?>` and `<?= ?>`: expressions, assignments (also to array elements and
+  properties), `echo`, `use`, `unset`, `if`, `foreach`, `for`, `while`, `switch`
+- PHP expressions: operators, string interpolation, arrays and spread, casts, `isset`,
+  `empty`, `match`, closures and `fn`, calling a variable, `instanceof`, `new`,
+  properties and methods (`->`, `?->`, `->$name`), static calls
+- Common PHP string, array, number, date and JSON functions; Laravel's `__()` with
+  `:name` placeholders, `trans_choice()` (English plural rule), `collect()` and the
+  usual collection methods, `data_get()`, `blank()`, `optional()`, `Js::from()` and a few
+  `Str`, `Arr`, `Carbon` and `View` calls
 - `Carbon::parse` (a number is a Unix timestamp) and `diffForHumans()` in English,
   through [dromara/carbon](https://github.com/dromara/carbon); it can differ from PHP
   by a unit where February is crossed from the end of January
+
+The templates in [testdata/laravel](testdata/laravel) render byte for byte as they do
+in Laravel 13.
 
 ## Your application's functions
 
@@ -56,8 +69,23 @@ env := blade.Env{
 	Conditions: map[string]blade.Func{"admin": isAdmin},      // @admin ... @endadmin
 	Services:   map[string]blade.Val{"App\\Texts": texts},    // @inject('texts', 'App\Texts')
 	Shared:     blade.Scope{"errors": blade.ErrorBag(nil)},   // like View::share
+	Components: map[string]blade.Component{"avatar": avatar}, // class of <x-avatar>
+	Environment: "local",                                     // @env, @production
 }
 ```
+
+Some directives call functions you register in `Functions`:
+
+| Directive | Needs |
+|---|---|
+| `@auth`, `@guest` | `auth()` returning an object with `check()` (and `guard()`) |
+| `@can`, `@cannot`, `@canany` | `can($ability, ...)` |
+| `@session`, `@context` | `session()`, `context()` returning objects with `has`, `get` |
+
+Directives of packages, such as `@vite` or `@livewire`, go in `Directives`. A registered
+directive or condition replaces the built-in one of the same name. `instanceof` and
+`$object::class` need your object to implement `Classed` and `Named`; `new Foo()` calls
+the static `Foo::__construct`.
 
 Check the number of arguments in your own functions: templates can pass any number.
 
@@ -76,10 +104,16 @@ A `Renderer` is for one request: do not share it between goroutines.
 
 ## Not supported
 
-Among others `@switch`, `@while`, `@auth`, `@can`, `@each`, named slots and
-component classes. Compiling such a template returns an error. Like Blade, an unknown
-`@name` is printed as text (CSS has many); `Template.Literal` lists the ones followed by
-`(`, so you can notice a directive you forgot to register.
+- PHP classes, functions, `try`/`throw`, by-reference variables and named arguments,
+  including the PHP part of Livewire Volt files
+- `echo` inside a closure
+- A block opened in one branch and closed outside it, such as an `@component` inside
+  `@if` with its `@endcomponent` after `@endif`
+- Plural rules other than English in `trans_choice()`
+
+Compiling such a template returns an error (the plural rule is the exception). Like
+Blade, an unknown `@name` is printed as text (CSS has many); `Template.Literal` lists the
+ones followed by `(`, so you can notice a directive you forgot to register.
 
 ## License
 

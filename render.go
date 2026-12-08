@@ -61,11 +61,6 @@ const (
 	maxIterations = 100000
 )
 
-var (
-	errBreak    = errors.New("@break outside a loop")
-	errContinue = errors.New("@continue outside a loop")
-)
-
 // NewRenderer creates a Renderer backed by views and env.
 func NewRenderer(views Views, env Env) *Renderer {
 	return &Renderer{
@@ -95,6 +90,7 @@ func (r *Renderer) Render(view string, data Scope) (string, error) {
 	maps.Copy(scope, data)
 	run := &run{Renderer: r, env: r.env, state: state}
 	run.env.state = state
+	run.env.calls = new(int)
 	if _, ok := run.env.Statics["View::exists"]; !ok {
 		statics := maps.Clone(run.env.Statics)
 		if statics == nil {
@@ -140,6 +136,8 @@ type run struct {
 	*Renderer
 	env   Env
 	state *renderState
+	slots Scope // of the component whose body is being rendered
+	aware Scope // attributes of the enclosing components
 }
 
 func (r *run) view(name string, scope Scope) (string, error) {
@@ -342,45 +340,41 @@ func (r *run) node(node *Node, scope Scope, out *strings.Builder) error {
 		return errContinue
 
 	case NodeStatements:
-		for _, statement := range node.Statements {
-			if statement.Expr == nil { // use
-				continue
-			}
-			if statement.Echo {
-				text, err := r.text(statement.Expr, scope)
-				if err != nil {
-					return err
-				}
-				out.WriteString(text)
-			} else if _, err := r.eval(statement.Expr, scope); err != nil {
-				return err
-			}
-		}
+		in := &interpreter{scope: scope, env: r.env, echo: func(s string) { out.WriteString(s) }}
+		return in.run(node.Statements)
 
 	case NodeInclude:
-		view := node.View
-		if node.ViewExpr != nil {
-			name, err := r.text(node.ViewExpr, scope)
-			if err != nil {
-				return err
-			}
-			view = stripNamespace(name)
-		}
-		if node.IfExists && !r.Exists(view) {
-			return nil
-		}
-		included := maps.Clone(scope)
-		if err := r.merge(included, node.Data); err != nil {
-			return err
-		}
-		rendered, err := r.view(view, included)
-		if err != nil {
-			return err
-		}
-		out.WriteString(rendered)
+		return r.include(node, scope, out)
 
 	case NodeComponent:
 		return r.component(node, scope, out)
+
+	case NodeViewComponent:
+		return r.viewComponent(node, scope, out)
+
+	case NodeSlot:
+		return r.slot(node, scope)
+
+	case NodeProps:
+		return r.props(node, scope)
+
+	case NodeAware:
+		return r.consume(node, scope)
+
+	case NodeSwitch:
+		return r.switchNode(node, scope, out)
+
+	case NodeWhile:
+		return r.whileNode(node, scope, out)
+
+	case NodeEach:
+		return r.each(node, scope, out)
+
+	case NodeError:
+		return r.errorNode(node, scope, out)
+
+	case NodeSession:
+		return r.sessionNode(node, scope, out)
 
 	case NodeSection:
 		name, err := r.name(node, scope)
@@ -502,23 +496,11 @@ func (r *run) node(node *Node, scope Scope, out *strings.Builder) error {
 		if err != nil {
 			return err
 		}
-		entries, ok := entriesOf(val)
-		if !ok {
-			entries = []Entry{{Key: IntKey(0), Val: val}}
+		classes, err := cssClasses(val)
+		if err != nil {
+			return err
 		}
-		var classes []string
-		for _, entry := range entries {
-			class := entry.Key.String()
-			if entry.Key.IsInt {
-				if class, err = entry.Val.ToPHPString(); err != nil {
-					return err
-				}
-			} else if !entry.Val.IsTruthy() {
-				continue
-			}
-			classes = append(classes, class)
-		}
-		out.WriteString(`class="` + Escape(strings.Join(classes, " ")) + `"`)
+		out.WriteString(`class="` + Escape(classes) + `"`)
 	}
 	return nil
 }
@@ -599,51 +581,6 @@ func destructure(scope Scope, bindings []Binding, value Val) error {
 		scope[b.Var] = item
 	}
 	return nil
-}
-
-// component renders an anonymous component: the view components.<name>, which
-// sees the shared variables, the attributes and $slot.
-func (r *run) component(node *Node, scope Scope, out *strings.Builder) error {
-	view := "components." + node.Name
-	if !r.Exists(view) && r.Exists(view+".index") {
-		view += ".index"
-	}
-	data := make(Scope, len(r.env.Shared)+len(node.Attributes)+1)
-	maps.Copy(data, r.env.Shared)
-	for _, attr := range node.Attributes {
-		var val Val
-		var err error
-		if attr.Expr != nil {
-			val, err = r.eval(attr.Expr, scope)
-		} else {
-			var text string
-			text, err = r.capture(attr.Value, scope)
-			val = StrVal(text)
-		}
-		if err != nil {
-			return err
-		}
-		data[camelCase(attr.Name)] = val
-	}
-	slot, err := r.capture(node.Body, scope)
-	if err != nil {
-		return err
-	}
-	data["slot"] = HTMLVal(strings.TrimSpace(slot))
-	rendered, err := r.view(view, data)
-	if err != nil {
-		return err
-	}
-	out.WriteString(rendered)
-	return nil
-}
-
-func camelCase(name string) string {
-	parts := strings.Split(name, "-")
-	for i := 1; i < len(parts); i++ {
-		parts[i] = upperFirst(parts[i])
-	}
-	return strings.Join(parts, "")
 }
 
 func keyToVal(k Key) Val {
