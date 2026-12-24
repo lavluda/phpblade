@@ -1,5 +1,12 @@
 # phpblade
 
+[![CI](https://github.com/lavluda/phpblade/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/lavluda/phpblade/actions/workflows/test.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/lavluda/phpblade.svg)](https://pkg.go.dev/github.com/lavluda/phpblade)
+[![Version](https://img.shields.io/github/v/tag/lavluda/phpblade?label=version&sort=semver)](https://github.com/lavluda/phpblade/tags)
+[![Go version](https://img.shields.io/github/go-mod/go-version/lavluda/phpblade)](https://github.com/lavluda/phpblade/blob/main/go.mod)
+[![License](https://img.shields.io/github/license/lavluda/phpblade)](https://github.com/lavluda/phpblade/blob/main/LICENSE)
+[![Open issues](https://img.shields.io/github/issues/lavluda/phpblade)](https://github.com/lavluda/phpblade/issues)
+
 Renders a subset of [Laravel Blade](https://laravel.com/docs/blade) templates in Go and
 evaluates the PHP expressions in them. It is for Go programs that must render the
 templates of an existing PHP application without changing them.
