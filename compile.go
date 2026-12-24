@@ -802,7 +802,8 @@ func (c *compiler) statement(nodes *[]Node, name, lower, args string, hasArgs bo
 		add(Node{Kind: NodeAware, Expression: list[0]})
 	case "style":
 		add(Node{Kind: NodeText, Text: `style="`})
-		add(Node{Kind: NodeEcho, Expression: &Expr{Kind: ExprStaticCall, Class: "Arr", Method: "toCssStyles", Args: list}})
+		styles := &Expr{Kind: ExprStaticCall, Class: "Arr", Method: "toCssStyles", Args: list}
+		add(Node{Kind: NodeEcho, Raw: true, Expression: callExpr("e", styles, literal(BoolVal(false)))})
 		add(Node{Kind: NodeText, Text: `"`})
 	case "bool":
 		add(Node{Kind: NodeEcho, Raw: true, Expression: &Expr{

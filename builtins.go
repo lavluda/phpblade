@@ -935,11 +935,13 @@ func init() {
 			if err != nil {
 				return NullVal(), err
 			}
-			s, err := v.ToPHPString()
+			env.NoDoubleEncode = true
+			s, err := escapeValue(v, env)
 			return HTMLVal(`<input type="hidden" name="_token" value="` + s + `" autocomplete="off">`), err
 		}},
-		"method_field": {1, func(args []Val, _ Env) (Val, error) {
-			s, err := args[0].ToPHPString()
+		"method_field": {1, func(args []Val, env Env) (Val, error) {
+			env.NoDoubleEncode = true
+			s, err := escapeValue(args[0], env)
 			return HTMLVal(`<input type="hidden" name="_method" value="` + s + `">`), err
 		}},
 	}

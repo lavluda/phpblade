@@ -134,10 +134,21 @@ func TestBoundAttributesAreEscaped(t *testing.T) {
 	}
 }
 
+func TestCSRFTokenIsEscaped(t *testing.T) {
+	env := blade.Env{Functions: map[string]blade.Func{
+		"csrf_token": func([]blade.Val) (blade.Val, error) { return blade.StrVal(`"><script>`), nil },
+	}}
+	check(t, env, nil, map[string]string{
+		`@csrf`: `<input type="hidden" name="_token" value="&quot;&gt;&lt;script&gt;" autocomplete="off">`,
+	})
+}
+
 func TestClearErrors(t *testing.T) {
 	for source, message := range map[string]string{
 		`<x-missing-view />`:                           "Unable to locate",
 		`<x-slot:a>b</x-slot>`:                         "outside a component",
+		`<x-dynamic-component component="../o" />`:     "Invalid component name [../o]",
+		`<x-dynamic-component component="o" @a="1" />`: "Invalid attribute name [@a]",
 		`@vite('app.js')`:                              "register it in Env.Directives",
 		`@php while (true) {} @endphp`:                 "ran too long",
 		`@php $f = fn ($f) => $f($f); $f($f); @endphp`: "nested too deeply",

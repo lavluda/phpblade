@@ -53,7 +53,8 @@ Import it as `blade "github.com/lavluda/phpblade"`.
   by a unit where February is crossed from the end of January
 
 The templates in [testdata/laravel](testdata/laravel) render byte for byte as they do
-in Laravel 13.
+in Laravel 13.49.0, which escapes `@class`, `@style`, `@method` and the objects in
+`$attributes->merge()`.
 
 ## Your application's functions
 

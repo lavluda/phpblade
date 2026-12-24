@@ -11,6 +11,11 @@ import (
 	blade "github.com/lavluda/phpblade"
 )
 
+// plain is like a Stringable: an object that prints as text, not as HTML.
+type plain struct{ blade.Record }
+
+func (*plain) String() string { return `"><i>&amp;'` }
+
 // TestMatchesLaravel compares renders with the output of real Laravel, recorded
 // by testdata/laravel/generate.php.
 func TestMatchesLaravel(t *testing.T) {
@@ -31,6 +36,8 @@ func TestMatchesLaravel(t *testing.T) {
 				Now: blade.DateFromTime(time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)),
 				Shared: blade.Scope{
 					"errors": blade.ErrorBag(map[string][]string{"title": {"The title is required."}}),
+					"plain":  blade.ObjectVal(&plain{}),
+					"markup": blade.HTMLVal(`<b title="x">&amp;</b>`),
 				},
 			}
 			got, err := blade.NewRenderer(cases[name].Views, env).Render("main", nil)

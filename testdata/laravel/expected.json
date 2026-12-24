@@ -129,5 +129,134 @@
             "main": "@php\n    $users = collect([\n        ['name' => 'Cy', 'age' => 30, 'team' => 'red', 'active' => true],\n        ['name' => 'Al', 'age' => 25, 'team' => 'blue', 'active' => false],\n        ['name' => 'Bo', 'age' => 41, 'team' => 'red', 'active' => true],\n    ]);\n@endphp\n{{ $users->count() }} {{ $users->sum('age') }} {{ $users->max('age') }} {{ $users->min('age') }} {{ $users->avg('age') }}\n{{ $users->pluck('name')->join(', ', ' and ') }}\n{{ $users->sortBy('name')->pluck('name')->implode(',') }} {{ $users->sortByDesc('age')->first()['name'] }}\n{{ $users->where('team', 'red')->count() }} {{ $users->where('age', '>', 26)->pluck('name')->implode(',') }} {{ $users->firstWhere('name', 'Al')['age'] }}\n{{ $users->filter(fn ($u) => $u['active'])->map(fn ($u) => strtoupper($u['name']))->values()->implode('|') }}\n{{ $users->reject(fn ($u) => $u['active'])->count() }} {{ $users->map(fn ($u) => $u['age'] + 1)->implode(',') }}\n@foreach($users->groupBy('team') as $team => $members){{ $team }}:{{ $members->count() }};@endforeach\n{{ $users->keyBy('name')->keys()->implode(',') }} {{ $users->pluck('team')->unique()->implode(',') }}\n{{ $users->pluck('name')->reverse()->implode(',') }} {{ $users->take(2)->count() }} {{ $users->take(-1)->first()['name'] }} {{ $users->skip(1)->count() }}\n{{ $users->contains('name', 'Bo') ? 'yes' : 'no' }} {{ $users->pluck('age')->contains(25) ? 'yes' : 'no' }} {{ $users->contains(fn ($u) => $u['age'] > 99) ? 'yes' : 'no' }}\n@foreach($users->pluck('name')->chunk(2) as $chunk)[{{ $chunk->implode(' ') }}]@endforeach\n{{ collect([3, 1, 2])->sort()->values()->implode('') }} {{ collect(['a' => 1])->merge(['b' => 2])->keys()->implode('') }}\n{{ collect([1, 2])->first(fn ($n) => $n > 1) }} {{ collect([])->first() ?? 'none' }} {{ collect([1, 2, 3])->last() }}\n{{ collect(['a' => 1, 'b' => 2, 'c' => 3])->only(['a', 'c'])->implode(',') }} {{ collect(['a' => 1, 'b' => 2])->except('a')->implode(',') }}"
         },
         "want": "3 96 41 25 32\nCy, Al and Bo\nAl,Bo,Cy Bo\n2 Cy,Bo 25\nCY|BO\n1 31,26,42\nred:2;blue:1;Cy,Al,Bo red,blue\nBo,Al,Cy 2 Bo 2\nyes yes no\n[Cy Al][Bo]123 ab\n2 none 3\n1,3 2"
+    },
+    "escape class": {
+        "views": {
+            "main": "<i @class([\"a\", \"b-$plain\" => true, \"c\\\"d\" => true, \"e&amp;f\" => true, e(\"g&h\")])></i><i @class([$plain, $markup])></i><i @class([])></i>"
+        },
+        "want": "<i class=\"a b-&quot;&gt;&lt;i&gt;&amp;&#039; c&quot;d e&amp;f g&amp;h\"></i><i class=\"&quot;&gt;&lt;i&gt;&amp;&#039; &lt;b title=&quot;x&quot;&gt;&amp;&lt;/b&gt;\"></i><i class=\"\"></i>"
+    },
+    "escape style": {
+        "views": {
+            "main": "<i @style([\"color: $plain\", \"font-family: \\\"Fira\\\"\" => true, \"a: &quot;b&quot;\"])></i><i @style([$markup])></i>"
+        },
+        "want": "<i style=\"color: &quot;&gt;&lt;i&gt;&amp;&#039;; font-family: &quot;Fira&quot;; a: &quot;b&quot;\"></i><i style=\"&lt;b title=&quot;x&quot;&gt;&amp;&lt;/b&gt;;\"></i>"
+    },
+    "escape method": {
+        "views": {
+            "main": "@method(\"PUT\")@method(\"a\\\"b&amp;c\")@method($plain)@method($markup)@method(null){{ method_field(\"<\") }}"
+        },
+        "want": "<input type=\"hidden\" name=\"_method\" value=\"PUT\"><input type=\"hidden\" name=\"_method\" value=\"a&quot;b&amp;c\"><input type=\"hidden\" name=\"_method\" value=\"&quot;&gt;&lt;i&gt;&amp;&#039;\"><input type=\"hidden\" name=\"_method\" value=\"<b title=\"x\">&amp;</b>\"><input type=\"hidden\" name=\"_method\" value=\"\"><input type=\"hidden\" name=\"_method\" value=\"&lt;\">"
+    },
+    "escape tag class": {
+        "views": {
+            "main": "<x-o @class([\"c&amp;d\", $plain]) /><x-o @style([$plain]) />",
+            "components.o": "<i {{ $attributes }}>"
+        },
+        "want": "<i class=\"c&amp;amp;d &quot;&gt;&lt;i&gt;&amp;amp;&#039;\"><i style=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;;\">"
+    },
+    "escape merge": {
+        "views": {
+            "main": "<x-o />",
+            "components.o": "<i {{ $attributes->merge([\"a\" => \"<\\\"&amp;\", \"b\" => $plain, \"c\" => $markup, \"d\" => 1, \"e\" => true, \"f\" => null, \"g\" => 1.5]) }}>"
+        },
+        "want": "<i a=\"&lt;&quot;&amp;amp;\" b=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" c=\"<b title=\\\"x\\\">&amp;</b>\" d=\"1\" e=\"e\" g=\"1.5\">"
+    },
+    "escape merge raw": {
+        "views": {
+            "main": "<x-o class=\"z\" />",
+            "components.o": "<i {{ $attributes->merge([\"a\" => \"<&amp;\", \"b\" => $plain, \"c\" => $markup, \"class\" => $plain], false) }}>"
+        },
+        "want": "<i a=\"<&amp;\" b=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" c=\"<b title=\\\"x\\\">&amp;</b>\" class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; z\">"
+    },
+    "escape merge replaced": {
+        "views": {
+            "main": "<x-o b=\"1\" :c=\"2\" :a=\"$plain\" :d=\"$markup\" />",
+            "components.o": "<i {{ $attributes->merge([\"a\" => $markup, \"b\" => $plain, \"c\" => $plain, \"d\" => $plain]) }}>"
+        },
+        "want": "<i a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" b=\"1\" c=\"2\" d=\"<b title=\\\"x\\\">&amp;</b>\">"
+    },
+    "escape merge class": {
+        "views": {
+            "main": "<x-o class=\"z\" style=\"y: 1\" /><x-o :class=\"$plain\" :style=\"$plain\" /><x-o />",
+            "components.o": "<i {{ $attributes->merge([\"class\" => $plain, \"style\" => $plain]) }}><i {{ $attributes->merge([\"class\" => $markup]) }}>"
+        },
+        "want": "<i class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; z\" style=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; y: 1;\"><i class=\"<b title=\\\"x\\\">&amp;</b> z\" style=\"y: 1;\"><i class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" style=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\"><i class=\"<b title=\\\"x\\\">&amp;</b> &quot;&gt;&lt;i&gt;&amp;amp;&#039;\" style=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\"><i class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" style=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\"><i class=\"<b title=\\\"x\\\">&amp;</b>\">"
+    },
+    "escape invoke": {
+        "views": {
+            "main": "<x-o />",
+            "components.o": "<i {{ $attributes([\"a\" => $plain, \"class\" => $plain]) }}>"
+        },
+        "want": "<i a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\">"
+    },
+    "escape prepends": {
+        "views": {
+            "main": "<x-o a=\"z\" b=\"z\" c=\"z\" /><x-o />",
+            "components.o": "<i {{ $attributes->merge([\"a\" => $attributes->prepends($plain), \"b\" => $attributes->prepends($markup), \"c\" => $attributes->prepends(\"<\\\"&amp;\")]) }}>"
+        },
+        "want": "<i a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; z\" b=\"<b title=\\\"x\\\">&amp;</b> z\" c=\"&lt;&quot;&amp;amp; z\"><i a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" b=\"<b title=\\\"x\\\">&amp;</b>\" c=\"&lt;&quot;&amp;amp;\">"
+    },
+    "escape prepends raw": {
+        "views": {
+            "main": "<x-o a=\"z\" b=\"z\" c=\"z\" /><x-o />",
+            "components.o": "<i {{ $attributes->merge([\"a\" => $attributes->prepends($plain), \"b\" => $attributes->prepends($markup), \"c\" => $attributes->prepends(\"<&amp;\")], false) }}>"
+        },
+        "want": "<i a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; z\" b=\"<b title=\\\"x\\\">&amp;</b> z\" c=\"<&amp; z\"><i a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" b=\"<b title=\\\"x\\\">&amp;</b>\" c=\"<&amp;\">"
+    },
+    "escape class method": {
+        "views": {
+            "main": "<x-o class=\"z\" /><x-o />",
+            "components.o": "<i {{ $attributes->class([$plain, $markup, \"a\\\"b\" => true]) }}><i {{ $attributes->style([$plain, \"a: \\\"b\\\"\"]) }}>"
+        },
+        "want": "<i class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; &lt;b title=&quot;x&quot;&gt;&amp;amp;&lt;/b&gt; a&quot;b z\"><i style=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;; a: &quot;b&quot;;\" class=\"z\"><i class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; &lt;b title=&quot;x&quot;&gt;&amp;amp;&lt;/b&gt; a&quot;b\"><i style=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;; a: &quot;b&quot;;\">"
+    },
+    "escape passed on": {
+        "views": {
+            "main": "<x-p :b=\"$plain\" />",
+            "components.p": "<x-o {{ $attributes->merge(['a' => $plain, 'c' => $markup, 'class' => $plain]) }} />",
+            "components.o": "<i {{ $attributes->merge([\"d\" => $plain]) }}>"
+        },
+        "want": "<i d=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" c=\"<b title=\\\"x\\\">&amp;</b>\" b=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\">"
+    },
+    "escape get": {
+        "views": {
+            "main": "<x-o />",
+            "components.o": "{{ $attributes->merge([\"a\" => $plain])->get(\"a\") }}|{{ $attributes->merge([\"a\" => $markup])->get(\"a\") }}"
+        },
+        "want": "&quot;&gt;&lt;i&gt;&amp;amp;&#039;|<b title=\"x\">&amp;</b>"
+    },
+    "escape slot": {
+        "views": {
+            "main": "<x-o><x-slot:s :a=\"$plain\" :b=\"$markup\" class=\"z\">t</x-slot></x-o>",
+            "components.o": "<i {{ $s->attributes->merge([\"class\" => $plain, \"c\" => $plain]) }}>"
+        },
+        "want": "<i class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; z\" c=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" b=\"<b title=\\\"x\\\">&amp;</b>\">"
+    },
+    "escape dynamic": {
+        "views": {
+            "main": "<x-dynamic-component component=\"o\" :a=\"$plain\" :b=\"$markup\" :c=\"1\" class=\"z\" />",
+            "components.o": "<i {{ $attributes->merge([\"class\" => $plain, \"d\" => $plain]) }}>"
+        },
+        "want": "<i class=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039; z\" d=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" a=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\" b=\"<b title=\\\"x\\\">&amp;</b>\" c=\"1\">"
+    },
+    "escape dynamic text": {
+        "views": {
+            "main": "<x-dynamic-component component=\"o\" a=\"{{ '<' }}\" b=\"&amp;\" c=\"{!! $plain !!}\" />",
+            "components.o": "<i {{ $attributes }}>"
+        },
+        "want": "<i a=\"&amp;lt;\" b=\"&amp;amp;\" c=\"&quot;&gt;&lt;i&gt;&amp;amp;&#039;\">"
+    },
+    "escape flags": {
+        "views": {
+            "main": "<i @checked($plain) @selected(\"\\\"\") @disabled(0) @readonly(\"0\") @required([1])>"
+        },
+        "want": "<i checked selected   required>"
+    },
+    "escape scripts": {
+        "views": {
+            "main": "<i a=\"@js(\"\\\"<&'\")\" b='@json(\"\\\"<&'\")' c=\"{{ Js::from([\"\\\"\" => \"<\"]) }}\">"
+        },
+        "want": "<i a=\"'\\u0022\\u003C\\u0026\\u0027'\" b='\"\\u0022\\u003C\\u0026\\u0027\"' c=\"JSON.parse('{\\u0022\\\\u0022\\u0022:\\u0022\\\\u003C\\u0022}')\">"
     }
 }

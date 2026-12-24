@@ -51,11 +51,21 @@ func (b *attributeBag) String() string {
 				value = key
 			}
 		default:
-			value, _ = e.Val.ToPHPString()
+			value = attributeText(e.Val)
 		}
 		out.WriteString(" " + key + `="` + strings.ReplaceAll(phpTrim(value), `"`, `\"`) + `"`)
 	}
 	return strings.TrimSpace(out.String())
+}
+
+// attributeText is what an attribute prints. An object that is not HTML comes
+// here unescaped: merge keeps it as it is.
+func attributeText(v Val) string {
+	text, _ := v.ToPHPString()
+	if v.Kind == KindObject && !v.Safe {
+		return Escape(text)
+	}
+	return text
 }
 
 func phpTrim(s string) string { return strings.Trim(s, " \t\n\r\x00\x0b") }
@@ -109,8 +119,7 @@ func (b *attributeBag) merge(defaults []Entry, escape bool) []Entry {
 			continue
 		}
 		preset, _ := ArrayVal(prepared).Get(e.Key)
-		first, _ := preset.ToPHPString()
-		value, _ := e.Val.ToPHPString()
+		first, value := attributeText(preset), attributeText(e.Val)
 		if key == "style" {
 			value = finish(value, ";")
 			if first != "" {
@@ -332,8 +341,9 @@ func (s *componentSlot) Call(method string, args []Val) (Val, error) {
 // ---- rendering ----
 
 // attributeValues evaluates the attributes of a tag: raw for the variables and
-// bag for $attributes, where bound strings are escaped.
-func (r *run) attributeValues(attributes []Attribute, scope Scope) (raw, bag []Entry, err error) {
+// bag for $attributes, where bound strings are escaped. A dynamic component
+// without a class passes its text attributes on as bound ones.
+func (r *run) attributeValues(attributes []Attribute, textIsBound bool, scope Scope) (raw, bag []Entry, err error) {
 	for _, attr := range attributes {
 		var value, safe Val
 		switch {
@@ -349,6 +359,9 @@ func (r *run) attributeValues(attributes []Attribute, scope Scope) (raw, bag []E
 			}
 			value = StrVal(text)
 			safe = value
+			if textIsBound {
+				safe = sanitize(value)
+			}
 		}
 		key := KeyFromName(attr.Name)
 		raw = setEntry(raw, key, value)
@@ -399,6 +412,9 @@ func (r *run) renderComponent(view string, data Scope, consumed Scope, body []No
 	return nil
 }
 
+// dynamicName is what <x-dynamic-component> takes as a component or attribute name.
+var dynamicName = regexp.MustCompile(`^[\w\-:.]+$`)
+
 // component renders <x-name>. The view sees the shared variables, the
 // attributes, $attributes, $slot and the named slots.
 func (r *run) component(node *Node, scope Scope, out *strings.Builder) error {
@@ -408,17 +424,26 @@ func (r *run) component(node *Node, scope Scope, out *strings.Builder) error {
 		if i < 0 {
 			return NewError("<x-dynamic-component> needs a component attribute")
 		}
-		values, _, err := r.attributeValues(attributes[i:i+1], scope)
+		values, _, err := r.attributeValues(attributes[i:i+1], false, scope)
 		if err != nil {
 			return err
 		}
 		if name, err = values[0].Val.ToPHPString(); err != nil {
 			return err
 		}
+		if !dynamicName.MatchString(name) {
+			return NewError(fmt.Sprintf("Invalid component name [%s].", name))
+		}
 		attributes = slices.Delete(slices.Clone(attributes), i, i+1)
 	}
+	short := stripNamespace(name)
+	class, registered := r.env.Components[name]
+	if !registered {
+		class, registered = r.env.Components[short]
+	}
+	isAnonymousDynamic := node.Name == "dynamic-component" && !registered
 
-	raw, bag, err := r.attributeValues(attributes, scope)
+	raw, bag, err := r.attributeValues(attributes, isAnonymousDynamic, scope)
 	if err != nil {
 		return err
 	}
@@ -436,6 +461,14 @@ func (r *run) component(node *Node, scope Scope, out *strings.Builder) error {
 		}
 	}
 
+	if isAnonymousDynamic {
+		for _, e := range bag {
+			if key := e.Key.String(); !dynamicName.MatchString(key) {
+				return NewError(fmt.Sprintf("Invalid attribute name [%s] for component [%s].", key, name))
+			}
+		}
+	}
+
 	variables := Scope{}
 	for _, e := range slices.Concat(forwarded, raw) {
 		variables[camel(e.Key.String())] = e.Val
@@ -447,12 +480,7 @@ func (r *run) component(node *Node, scope Scope, out *strings.Builder) error {
 	maps.Copy(data, variables)
 
 	// <x-mail::button> is the view "button" unless components.button exists.
-	short := stripNamespace(name)
 	view, found := "", false
-	class, registered := r.env.Components[name]
-	if !registered {
-		class, registered = r.env.Components[short]
-	}
 	if registered {
 		classView, extra, err := class(maps.Clone(variables))
 		if err != nil {
@@ -516,7 +544,7 @@ func (r *run) slot(node *Node, scope Scope) error {
 		r.slots[name] = value
 		return nil
 	}
-	_, attributes, err := r.attributeValues(node.Attributes, scope)
+	_, attributes, err := r.attributeValues(node.Attributes, false, scope)
 	if err != nil {
 		return err
 	}

@@ -500,7 +500,7 @@ func (r *run) node(node *Node, scope Scope, out *strings.Builder) error {
 		if err != nil {
 			return err
 		}
-		out.WriteString(`class="` + Escape(classes) + `"`)
+		out.WriteString(`class="` + EscapeOnce(classes) + `"`)
 	}
 	return nil
 }

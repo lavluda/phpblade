@@ -55,6 +55,8 @@ foreach (require __DIR__.'/cases.php' as $name => $views) {
     Illuminate\View\Component::forgetFactory();
     $errors = (new ViewErrorBag)->put('default', new MessageBag(['title' => ['The title is required.']]));
     $app['view']->share('errors', $errors);
+    $app['view']->share('plain', str('"><i>&amp;\''));
+    $app['view']->share('markup', new Illuminate\Support\HtmlString('<b title="x">&amp;</b>'));
     try {
         $expected[$name] = ['views' => $views, 'want' => $app['view']->make('main')->render()];
     } catch (Throwable $e) {
