@@ -7,9 +7,23 @@
 [![License](https://img.shields.io/github/license/lavluda/phpblade)](https://github.com/lavluda/phpblade/blob/main/LICENSE)
 [![Open issues](https://img.shields.io/github/issues/lavluda/phpblade)](https://github.com/lavluda/phpblade/issues)
 
+**Render your existing Laravel Blade templates in Go.**
+
+[Install](#install) · [Quick start](#quick-start) · [Supported](#supported) · [Your application's functions](#your-applications-functions) · [Not supported](#not-supported) · [License](#license)
+
 Renders a subset of [Laravel Blade](https://laravel.com/docs/blade) templates in Go and
 evaluates the PHP expressions in them. It is for Go programs that must render the
 templates of an existing PHP application without changing them.
+
+## Install
+
+```sh
+go get github.com/lavluda/phpblade
+```
+
+Requires Go 1.24 or later.
+
+## Quick start
 
 ```go
 views := blade.MapViews{"hello": `Hello {{ $name }}`}
@@ -123,6 +137,13 @@ Compiling such a template returns an error (the plural rule is the exception). L
 Blade, an unknown `@name` is printed as text (CSS has many); `Template.Literal` lists the
 ones followed by `(`, so you can notice a directive you forgot to register.
 
+There is also a [Rust version](https://github.com/lavluda/phpblade-rs).
+
+## Contributing
+
+Bug reports and pull requests are welcome. For a large change, please
+[open an issue](https://github.com/lavluda/phpblade/issues) first. Run `go test ./...` before you send a pull request.
+
 ## License
 
-MIT
+[MIT](https://github.com/lavluda/phpblade/blob/main/LICENSE)
