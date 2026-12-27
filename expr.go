@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
+	"math/bits"
 	"regexp"
 	"strconv"
 	"strings"
@@ -54,6 +56,8 @@ type Env struct {
 
 	state   *renderState
 	calls   *int              // depth of closure calls, shared by all closures
+	level   int               // of nesting, see maxLevel
+	current *int              // the level of the last expression, where a closure goes on
 	imports map[string]string // `use` statements of the view being rendered
 }
 
@@ -253,18 +257,22 @@ func lex(source string) ([]token, error) {
 			numStr, next := takeWhile(chars, i, func(r rune) bool {
 				return (r >= '0' && r <= '9') || r == '.'
 			})
-			if strings.ContainsRune(numStr, '.') {
+			octal := len(numStr) > 1 && numStr[0] == '0' && !strings.Contains(numStr, ".")
+			base := 10
+			if octal {
+				base = 8
+			}
+			n, intErr := strconv.ParseInt(numStr, base, 64)
+			if intErr == nil {
+				tokens = append(tokens, token{kind: tokInt, intV: n})
+			} else if octal {
+				return nil, NewError(fmt.Sprintf("Invalid numeric literal in `%s`", source))
+			} else { // too large for an integer, or with a fraction
 				f, err := strconv.ParseFloat(numStr, 64)
 				if err != nil {
 					return nil, NewError(fmt.Sprintf("Bad number in `%s`", source))
 				}
 				tokens = append(tokens, token{kind: tokFloat, fltV: f})
-			} else {
-				n, err := strconv.ParseInt(numStr, 10, 64)
-				if err != nil {
-					return nil, NewError(fmt.Sprintf("Bad number in `%s`", source))
-				}
-				tokens = append(tokens, token{kind: tokInt, intV: n})
 			}
 			i = next
 			continue
@@ -360,11 +368,32 @@ func lexString(chars []rune, start int, source string) (string, []interpPart, in
 					b.WriteRune(next)
 					i += 2
 					continue
+				case 'v', 'e', 'f':
+					b.WriteByte(map[rune]byte{'v': '\v', 'e': 0x1b, 'f': '\f'}[next])
+					i += 2
+					continue
+				case 'u':
+					if i+2 >= len(chars) || chars[i+2] != '{' {
+						break
+					}
+					digits, end := takeWhile(chars, i+3, func(r rune) bool { return r != '}' && r != quote })
+					code, err := strconv.ParseUint(digits, 16, 32)
+					if err != nil || code > unicode.MaxRune || end >= len(chars) || chars[end] != '}' {
+						return "", nil, 0, NewError(fmt.Sprintf("Invalid UTF-8 codepoint escape sequence in `%s`", source))
+					}
+					b.WriteRune(rune(code))
+					i = end + 1
+					continue
+				}
+				if code, end, ok := byteEscape(chars, i+1); ok {
+					b.WriteByte(code)
+					i = end
+					continue
 				}
 			}
 		}
 		if quote == '"' && ch == '$' && i+1 < len(chars) && isNameStart(chars[i+1]) {
-			// "$name", "$name[key]" and "$name->property"
+			// "$name", "$name[key]", "$name->property" and "$name?->property"
 			name, end := takeWhile(chars, i+1, isName)
 			code := "$" + name
 			switch {
@@ -379,6 +408,9 @@ func lexString(chars []rune, start int, source string) (string, []interpPart, in
 			case end+2 < len(chars) && chars[end] == '-' && chars[end+1] == '>' && isNameStart(chars[end+2]):
 				prop, after := takeWhile(chars, end+2, isName)
 				code, end = code+"->"+prop, after
+			case end+3 < len(chars) && string(chars[end:end+3]) == "?->" && isNameStart(chars[end+3]):
+				prop, after := takeWhile(chars, end+3, isName)
+				code, end = code+"?->"+prop, after
 			}
 			embed(code)
 			i = end
@@ -411,15 +443,34 @@ func lexString(chars []rune, start int, source string) (string, []interpPart, in
 	return "", nil, 0, NewError(fmt.Sprintf("Unterminated string in `%s`", source))
 }
 
+// byteEscape reads the octal or `x41` digits after a backslash.
+func byteEscape(chars []rune, start int) (code byte, end int, ok bool) {
+	base, most := 8, 3
+	if chars[start] == 'x' {
+		base, most, start = 16, 2, start+1
+	}
+	n, end := 0, start
+	for ; end < len(chars) && end-start < most; end++ {
+		digit, err := strconv.ParseUint(string(chars[end]), base, 8)
+		if err != nil {
+			break
+		}
+		n = n*base + int(digit)
+	}
+	return byte(n), end, end > start
+}
+
 // ---- parser ----
 
 // Parse parses a PHP expression string into an Expr AST.
-func Parse(source string) (*Expr, error) {
+func Parse(source string) (*Expr, error) { return parseAt(source, 0) }
+
+func parseAt(source string, depth int) (*Expr, error) {
 	tokens, err := lex(source)
 	if err != nil {
 		return nil, err
 	}
-	p := &parser{tokens: tokens, source: source}
+	p := &parser{tokens: tokens, source: source, depth: depth}
 	expr, err := p.expression(0)
 	if err != nil {
 		return nil, err
@@ -591,6 +642,36 @@ type parser struct {
 	tokens []token
 	pos    int
 	source string
+	depth  int
+}
+
+// A stack overflow ends the whole Go program, so nesting has a limit.
+const (
+	maxNesting = 10000 // of an expression, while it is parsed
+
+	// Views, blocks, statements, closures and expressions share this limit, as
+	// they share the stack. A value cannot be nested deeper either.
+	maxLevel    = 10000
+	blockLevels = 8 // what compiling a block counts for: it takes that much more stack
+)
+
+var errTooDeep = NewError("The template is nested too deeply")
+
+// checked reports a value that is nested too deeply to compare or print.
+func checked(v Val, err error) (Val, error) {
+	if err == nil && v.nested > maxLevel {
+		return NullVal(), NewError("The array is nested too deeply")
+	}
+	return v, err
+}
+
+// enter counts one level of nesting, until the returned function is called.
+func (p *parser) enter() (func(), error) {
+	if p.depth >= maxNesting {
+		return nil, NewError("The PHP is nested too deeply")
+	}
+	p.depth++
+	return func() { p.depth-- }, nil
 }
 
 func (p *parser) err(msg string) error {
@@ -692,6 +773,11 @@ func infixPower(tok token) uint8 {
 }
 
 func (p *parser) expression(minPower uint8) (*Expr, error) {
+	leave, err := p.enter()
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	left, err := p.unary()
 	if err != nil {
 		return nil, err
@@ -789,6 +875,11 @@ var casts = map[string]CastKind{
 }
 
 func (p *parser) unary() (*Expr, error) {
+	leave, err := p.enter()
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	if p.eatOp("@") {
 		inner, err := p.unary()
 		if err != nil {
@@ -993,7 +1084,7 @@ func (p *parser) primary() (*Expr, error) {
 		for _, part := range tok.parts {
 			piece := &Expr{Kind: ExprLit, Lit: StrVal(part.text)}
 			if part.source != "" {
-				if piece, err = Parse(part.source); err != nil {
+				if piece, err = parseAt(part.source, p.depth); err != nil {
 					return nil, err
 				}
 			}
@@ -1201,10 +1292,17 @@ func (p *parser) match() (*Expr, error) {
 
 // Eval evaluates the expression in scope and env.
 func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
-	switch e.Kind {
-	case ExprLit:
+	if e.Kind == ExprLit {
 		return e.Lit, nil
-
+	}
+	if env.level++; env.level > maxLevel {
+		return NullVal(), errTooDeep
+	}
+	if env.current == nil {
+		env.calls, env.current = new(int), new(int)
+	}
+	*env.current = env.level
+	switch e.Kind {
 	case ExprVar:
 		name, err := e.variableName(scope, env)
 		if err != nil {
@@ -1246,11 +1344,30 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 			v, _ := baseVal.Obj.Property(key.String())
 			return v, nil
 		}
+		if baseVal.Kind == KindStr {
+			v, ok := stringOffset(baseVal.Str, idxVal)
+			if !ok {
+				return NullVal(), NewError(fmt.Sprintf("Uninitialized string offset %s", quoteKey(key)))
+			}
+			return v, nil
+		}
 		return NullVal(), nil
 
 	case ExprArray:
 		entries := make([]Entry, 0, len(e.ArrayItems))
-		var nextIndex int64
+		next, numbered := IntKey(0), false
+		positions := map[Key]int{}
+		put := func(key Key, val Val) {
+			if key.IsInt && (!numbered || key.Int >= next.Int) {
+				next, numbered = IntKey(key.Int+1), true
+			}
+			if i, ok := positions[key]; ok {
+				entries[i].Val = val
+				return
+			}
+			positions[key] = len(entries)
+			entries = append(entries, Entry{Key: key, Val: val})
+		}
 		for _, item := range e.ArrayItems {
 			if item.Value == nil {
 				return NullVal(), NewError("Cannot use empty array elements in arrays")
@@ -1266,12 +1383,9 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 				}
 				for _, entry := range more {
 					if entry.Key.IsInt {
-						entry.Key = IntKey(nextIndex)
-						nextIndex++
-						entries = append(entries, entry)
-					} else {
-						entries = setEntry(entries, entry.Key, entry.Val)
+						entry.Key = next
 					}
+					put(entry.Key, entry.Val)
 				}
 				continue
 			}
@@ -1279,25 +1393,21 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 			if err != nil {
 				return NullVal(), err
 			}
-			var key Key
 			if item.Key != nil {
 				kv, err := item.Key.Eval(scope, env)
 				if err != nil {
 					return NullVal(), err
 				}
-				key, err = KeyFromVal(kv)
+				key, err := KeyFromVal(kv)
 				if err != nil {
 					return NullVal(), err
 				}
-			} else {
-				key = IntKey(nextIndex)
+				put(key, val)
+				continue
 			}
-			if key.IsInt && key.Int+1 > nextIndex {
-				nextIndex = key.Int + 1
-			}
-			entries = append(entries, Entry{Key: key, Val: val})
+			put(next, val)
 		}
-		return ArrayVal(entries), nil
+		return checked(ArrayVal(entries), nil)
 
 	case ExprConcat:
 		lv, err := e.Left.Eval(scope, env)
@@ -1424,7 +1534,7 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		if err != nil {
 			return NullVal(), err
 		}
-		return callFunction(imported(env, "function", e.Name, env.Functions), vals, env)
+		return checked(callFunction(imported(env, "function", e.Name, env.Functions), vals, env))
 
 	case ExprStaticCall:
 		vals, err := evalAll(e.Args, scope, env)
@@ -1432,16 +1542,16 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 			return NullVal(), err
 		}
 		if e.Left == nil {
-			return callStatic(e.Class, e.Method, vals, env)
+			return checked(callStatic(e.Class, e.Method, vals, env))
 		}
 		on, err := e.Left.Eval(scope, env)
 		if err != nil {
 			return NullVal(), err
 		}
-		return staticOn(on, e.Method, vals, env)
+		return checked(staticOn(on, e.Method, vals, env))
 
 	case ExprMethod:
-		return callMethod(e, scope, env)
+		return checked(callMethod(e, scope, env))
 
 	case ExprProperty:
 		base, err := e.Left.Eval(scope, env)
@@ -1476,18 +1586,17 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		case ExprArithmetic:
 			return arithmetic(e.Op, lv, rv)
 		}
-		order := compareValues(lv, rv)
 		switch e.Op {
 		case "<":
-			return BoolVal(order < 0), nil
+			return BoolVal(compareValues(lv, rv) < 0), nil
 		case "<=":
-			return BoolVal(order <= 0), nil
-		case ">":
-			return BoolVal(order > 0), nil
+			return BoolVal(compareValues(lv, rv) <= 0), nil
+		case ">": // PHP swaps the operands, which matters for arrays that have no order
+			return BoolVal(compareValues(rv, lv) < 0), nil
 		case ">=":
-			return BoolVal(order >= 0), nil
+			return BoolVal(compareValues(rv, lv) <= 0), nil
 		}
-		return IntVal(int64(order)), nil
+		return IntVal(int64(compareValues(lv, rv))), nil
 
 	case ExprNegate:
 		v, err := e.Left.Eval(scope, env)
@@ -1532,6 +1641,12 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 				return NullVal(), NewError(fmt.Sprintf("Undefined variable $%s", e.Name))
 			}
 			before = old
+			switch {
+			case old.Kind == KindBool:
+				return NullVal(), NewError("Increment on type bool has no effect")
+			case old.IsNull() && e.Op == "--":
+				return old, nil
+			}
 			return arithmetic(e.Op[:1], old, IntVal(1))
 		})
 		if err != nil {
@@ -1554,7 +1669,7 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		if err != nil {
 			return NullVal(), err
 		}
-		return invoke(target, vals, env)
+		return checked(invoke(target, vals, env))
 
 	case ExprClosure:
 		captured := scope
@@ -1566,10 +1681,11 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		} else if e.Left == nil {
 			captured = Scope{}
 		}
-		if env.calls == nil {
-			env.calls = new(int)
+		v := ObjectVal(&closure{expr: e, captured: maps.Clone(captured), env: env})
+		for _, value := range captured {
+			v.nested = max(v.nested, value.nested+1)
 		}
-		return ObjectVal(&closure{expr: e, captured: maps.Clone(captured), env: env}), nil
+		return checked(v, nil)
 
 	case ExprInstanceOf:
 		v, ok, err := e.Left.evalQuiet(scope, env)
@@ -1593,7 +1709,7 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		if err != nil {
 			return NullVal(), err
 		}
-		return construct(env.className(e.Class), vals, env)
+		return checked(construct(env.className(e.Class), vals, env))
 
 	case ExprSilence:
 		v, ok, err := e.Left.evalQuiet(scope, env)
@@ -1668,6 +1784,9 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 }
 
 func (e *Expr) evalQuiet(scope Scope, env Env) (Val, bool, error) {
+	if env.level++; env.level > maxLevel {
+		return NullVal(), false, errTooDeep
+	}
 	switch e.Kind {
 	case ExprProperty:
 		base, ok, err := e.Left.evalQuiet(scope, env)
@@ -1708,13 +1827,8 @@ func (e *Expr) evalQuiet(scope Scope, env Env) (Val, bool, error) {
 			v, found := baseVal.Obj.Property(key.String())
 			return v, found, nil
 		case KindStr:
-			if key.IsInt && key.Int >= 0 {
-				runes := []rune(baseVal.Str)
-				if int(key.Int) < len(runes) {
-					return StrVal(string(runes[key.Int])), true, nil
-				}
-			}
-			return NullVal(), false, nil
+			v, found := stringOffset(baseVal.Str, idxVal)
+			return v, found, nil
 		default:
 			return NullVal(), false, nil
 		}
@@ -1727,12 +1841,32 @@ func (e *Expr) evalQuiet(scope Scope, env Env) (Val, bool, error) {
 	}
 }
 
+// stringOffset is $text[index]: one byte, counted from the end if negative.
+func stringOffset(text string, index Val) (Val, bool) {
+	n, ok := numericValue(index)
+	if index.Kind == KindBool || index.Kind == KindFloat {
+		n, ok = IntVal(ToPHPInt(index)), true
+	}
+	if !ok || n.Kind != KindInt {
+		return NullVal(), false
+	}
+	if n.Int < 0 {
+		n.Int += int64(len(text))
+	}
+	if n.Int < 0 || n.Int >= int64(len(text)) {
+		return NullVal(), false
+	}
+	return StrVal(text[n.Int : n.Int+1]), true
+}
+
 func quoteKey(k Key) string {
 	if k.IsInt {
 		return strconv.FormatInt(k.Int, 10)
 	}
 	return fmt.Sprintf("%q", k.Str)
 }
+
+var negativeNumber = regexp.MustCompile(`^[ \t\n\r\v\f]*-\.?[0-9]`)
 
 func castValue(cast CastKind, v Val) (Val, error) {
 	switch cast {
@@ -1750,7 +1884,11 @@ func castValue(cast CastKind, v Val) (Val, error) {
 		return IntVal(ToPHPInt(v)), nil
 	case CastFloat:
 		if v.Kind == KindStr {
-			f, _ := strconv.ParseFloat(strings.TrimSpace(v.Str), 64)
+			n, _ := numberPrefix(v.Str)
+			f, _ := n.asFloat64()
+			if f == 0 && negativeNumber.MatchString(v.Str) {
+				f = math.Copysign(0, -1)
+			}
 			return FloatVal(f), nil
 		}
 		if v.Kind == KindFloat {
@@ -1783,9 +1921,18 @@ func ToPHPInt(v Val) int64 {
 	case KindInt:
 		return v.Int
 	case KindFloat:
-		return int64(v.Float)
+		return floatToInt(v.Float)
 	case KindStr:
-		return leadingInt(v.Str)
+		n, _ := numberPrefix(v.Str)
+		switch {
+		case n.Kind != KindFloat || math.IsInf(n.Float, 0):
+			return n.Int
+		case n.Float >= math.MaxInt64: // text saturates, other than a float
+			return math.MaxInt64
+		case n.Float <= math.MinInt64:
+			return math.MinInt64
+		}
+		return int64(n.Float)
 	case KindArray:
 		if len(v.Array) > 0 {
 			return 1
@@ -1798,22 +1945,36 @@ func ToPHPInt(v Val) int64 {
 	}
 }
 
-func leadingInt(text string) int64 {
-	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
-	end := 0
-	for i := 0; i < len(trimmed); i++ {
-		ch := trimmed[i]
-		if (ch >= '0' && ch <= '9') || (i == 0 && (ch == '-' || ch == '+')) {
-			end = i + 1
-		} else {
-			break
-		}
-	}
-	n, err := strconv.ParseInt(trimmed[:end], 10, 64)
-	if err != nil {
+// floatToInt mirrors PHP (int) $float: modulo 2^64, and 0 for INF and NAN.
+func floatToInt(f float64) int64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0
 	}
-	return n
+	if math.Abs(f) < 1<<62 {
+		return int64(f)
+	}
+	f = math.Mod(f, 1<<64)
+	if f < 0 {
+		f += 1 << 64
+	}
+	return int64(uint64(f))
+}
+
+var phpNumber = regexp.MustCompile(`^[ \t\n\r\v\f]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)`)
+
+// numberPrefix reads the number at the start of text and returns the rest. It
+// is the integer 0 if there is none.
+func numberPrefix(text string) (Val, string) {
+	match := phpNumber.FindStringSubmatchIndex(text)
+	if match == nil {
+		return IntVal(0), text
+	}
+	number, rest := text[match[2]:match[3]], text[match[1]:]
+	if n, err := strconv.ParseInt(number, 10, 64); err == nil {
+		return IntVal(n), rest
+	}
+	f, _ := strconv.ParseFloat(number, 64) // INF if it is out of range
+	return FloatVal(f), rest
 }
 
 func translate(env Env, message Val) (Val, error) {
@@ -2016,6 +2177,9 @@ func callFunction(name string, vals []Val, env Env) (Val, error) {
 		}
 
 	case "__", "trans":
+		if err := sameLocale(name, 3, arg(vals, 2), env); err != nil {
+			return NullVal(), err
+		}
 		if len(vals) == 1 {
 			return translate(env, vals[0])
 		}
@@ -2045,7 +2209,7 @@ func callFunction(name string, vals []Val, env Env) (Val, error) {
 			if err != nil {
 				return NullVal(), err
 			}
-			re, err := phpRegex(patStr)
+			re, err := phpRegex(patStr, subjStr)
 			if err != nil {
 				return NullVal(), err
 			}
@@ -2077,7 +2241,8 @@ func formatArg(v Val) (any, error) {
 	}
 }
 
-func phpRegex(pattern string) (*regexp.Regexp, error) {
+// phpRegex compiles a PCRE pattern that is to be used on subject.
+func phpRegex(pattern, subject string) (*regexp.Regexp, error) {
 	if pattern == "" {
 		return nil, NewError("preg_replace(): empty regular expression")
 	}
@@ -2096,10 +2261,20 @@ func phpRegex(pattern string) (*regexp.Regexp, error) {
 	delimStr := string(delim)
 	body := strings.ReplaceAll(string(runes[1:end]), "\\"+delimStr, delimStr)
 	var flags strings.Builder
+	anchored := false
 	for _, f := range runes[end+1:] {
 		switch f {
-		case 'i', 'm', 's':
+		case 'i', 'm', 's', 'U':
 			flags.WriteRune(f)
+		case 'u', 'S', 'D', 'X', 'J':
+		case 'A':
+			anchored = true
+		default:
+			// These change nothing in a pattern without what they are about.
+			if f == 'x' && !strings.ContainsAny(body, " \t\n\r\f\v#") || f == 'n' && !strings.Contains(body, "(") {
+				continue
+			}
+			return nil, NewError(fmt.Sprintf("preg_replace(): the modifier '%c' is not supported", f))
 		}
 	}
 	src := body
@@ -2110,27 +2285,41 @@ func phpRegex(pattern string) (*regexp.Regexp, error) {
 	if err != nil {
 		return nil, NewError(fmt.Sprintf("preg_replace(): %v", err))
 	}
+	if anchored { // each match must begin where the one before it ends
+		position := 0
+		for _, match := range re.FindAllStringIndex(subject, -1) {
+			if match[0] != position {
+				return nil, NewError("preg_replace(): the modifier 'A' is not supported for this text")
+			}
+			position = match[1]
+		}
+	}
 	return re, nil
 }
 
+// phpReplacement turns `$1`, `${1}` and `\1` into Go's `${1}`.
 func phpReplacement(rep string) string {
 	var out strings.Builder
-	runes := []rune(rep)
-	for i := 0; i < len(runes); {
-		ch := runes[i]
-		if (ch == '$' || ch == '\\') && i+1 < len(runes) && runes[i+1] >= '0' && runes[i+1] <= '9' {
-			fmt.Fprintf(&out, "${%c}", runes[i+1])
-			i += 2
-		} else if ch == '$' {
-			out.WriteString("$$")
-			i++
-		} else {
-			out.WriteRune(ch)
+	for i := 0; i < len(rep); {
+		if match := backreference.FindStringSubmatch(rep[i:]); match != nil {
+			group, _ := strconv.Atoi(match[1] + match[2]) // $01 is group 1
+			fmt.Fprintf(&out, "${%d}", group)
+			i += len(match[0])
+			continue
+		}
+		if rep[i] == '\\' && i+1 < len(rep) && (rep[i+1] == '\\' || rep[i+1] == '$') {
 			i++
 		}
+		if rep[i] == '$' {
+			out.WriteByte('$')
+		}
+		out.WriteByte(rep[i])
+		i++
 	}
 	return out.String()
 }
+
+var backreference = regexp.MustCompile(`^(?:[$\\](\d\d?)|\$\{(\d\d?)\})`)
 
 func callStatic(class, method string, vals []Val, env Env) (Val, error) {
 	class = env.className(class)
@@ -2244,12 +2433,8 @@ func numericValue(v Val) (Val, bool) {
 	case KindInt, KindFloat:
 		return v, true
 	case KindStr:
-		text := strings.TrimSpace(v.Str)
-		if n, err := strconv.ParseInt(text, 10, 64); err == nil {
-			return IntVal(n), true
-		}
-		if f, err := strconv.ParseFloat(text, 64); err == nil && !strings.ContainsAny(text, "xXnNiI_") {
-			return FloatVal(f), true
+		if n, rest := numberPrefix(v.Str); len(rest) < len(v.Str) && strings.Trim(rest, " \t\n\r\v\f") == "" {
+			return n, true
 		}
 	}
 	return NullVal(), false
@@ -2272,46 +2457,73 @@ func arithmetic(op string, left, right Val) (Val, error) {
 		return NullVal(), err
 	}
 	switch op {
-	case "|":
-		return IntVal(ToPHPInt(l) | ToPHPInt(r)), nil
-	case "&":
-		return IntVal(ToPHPInt(l) & ToPHPInt(r)), nil
-	}
-	if op == "%" {
-		if ToPHPInt(r) == 0 {
+	case "|", "&":
+		if left.Kind == KindStr && right.Kind == KindStr {
+			return NullVal(), NewError("Unsupported operator " + op + " on two strings")
+		}
+		if op == "|" {
+			return IntVal(ToPHPInt(left) | ToPHPInt(right)), nil
+		}
+		return IntVal(ToPHPInt(left) & ToPHPInt(right)), nil
+	case "%":
+		if ToPHPInt(right) == 0 {
 			return NullVal(), NewError("Modulo by zero")
 		}
-		return IntVal(ToPHPInt(l) % ToPHPInt(r)), nil
+		return IntVal(ToPHPInt(left) % ToPHPInt(right)), nil
 	}
 	lf, _ := l.asFloat64()
 	rf, _ := r.asFloat64()
 	ints := l.Kind == KindInt && r.Kind == KindInt
-	switch op {
+	switch op { // an integer result that does not fit becomes a float
 	case "+":
-		if ints {
-			return IntVal(l.Int + r.Int), nil
+		if n := l.Int + r.Int; ints && (n > l.Int) == (r.Int > 0) {
+			return IntVal(n), nil
 		}
 		return FloatVal(lf + rf), nil
 	case "-":
-		if ints {
-			return IntVal(l.Int - r.Int), nil
+		if n := l.Int - r.Int; ints && (n < l.Int) == (r.Int > 0) {
+			return IntVal(n), nil
 		}
 		return FloatVal(lf - rf), nil
 	case "*":
 		if ints {
-			return IntVal(l.Int * r.Int), nil
+			limit := uint64(math.MaxInt64)
+			if (l.Int < 0) != (r.Int < 0) {
+				limit++
+			}
+			if high, low := bits.Mul64(magnitude(l.Int), magnitude(r.Int)); high == 0 && low <= limit {
+				return IntVal(l.Int * r.Int), nil
+			}
 		}
 		return FloatVal(lf * rf), nil
 	case "/":
 		if rf == 0 {
 			return NullVal(), NewError("Division by zero")
 		}
-		if ints && l.Int%r.Int == 0 {
+		if ints && l.Int%r.Int == 0 && (l.Int != math.MinInt64 || r.Int != -1) {
 			return IntVal(l.Int / r.Int), nil
 		}
 		return FloatVal(lf / rf), nil
 	}
 	return NullVal(), NewError("Unsupported operator " + op)
+}
+
+func magnitude(n int64) uint64 {
+	if n < 0 {
+		return -uint64(n)
+	}
+	return uint64(n)
+}
+
+// isObject reports a value that is an object in PHP, as an HtmlString is.
+func isObject(v Val) bool { return v.Kind == KindObject || v.Kind == KindDate || v.Safe }
+
+// tooLarge is the sign of an integer in text that does not fit in PHP's int, or 0.
+func tooLarge(v, number Val) int {
+	if v.Kind != KindStr || number.Kind != KindFloat || strings.ContainsAny(v.Str, ".eE") {
+		return 0
+	}
+	return cmp.Compare(number.Float, 0)
 }
 
 // compareValues orders two values like PHP <=>.
@@ -2329,18 +2541,51 @@ func compareValues(a, b Val) int {
 		}
 		return cmp.Compare(boolInt(a.IsTruthy()), boolInt(b.IsTruthy()))
 	}
+	switch {
+	case a.Kind == KindArray && b.Kind == KindArray:
+		if len(a.Array) != len(b.Array) {
+			return cmp.Compare(len(a.Array), len(b.Array))
+		}
+		at := b.finder()
+		for i, entry := range a.Array {
+			other, ok := at(i, entry.Key)
+			if !ok {
+				return 1
+			}
+			if order := compareValues(entry.Val, other); order != 0 {
+				return order
+			}
+		}
+		return 0
+	case a.Kind == KindArray && !isObject(b), b.Kind == KindArray && isObject(a):
+		return 1
+	case a.Kind == KindArray || b.Kind == KindArray:
+		return -1
+	}
 	an, aok := numericValue(a)
 	bn, bok := numericValue(b)
 	if aok && bok {
+		if an.Kind == KindInt && bn.Kind == KindInt {
+			return cmp.Compare(an.Int, bn.Int)
+		}
 		af, _ := an.asFloat64()
 		bf, _ := bn.asFloat64()
-		return cmp.Compare(af, bf)
+		// Integers in text that are too large for PHP do not lose digits here.
+		as, bs := tooLarge(a, an), tooLarge(b, bn)
+		switch {
+		case b.Kind == KindStr && as != 0 && bn.Kind == KindInt:
+			return as
+		case a.Kind == KindStr && bs != 0 && an.Kind == KindInt:
+			return -bs
+		case af != bf || a.Kind != KindStr || b.Kind != KindStr || (!math.IsInf(af, 0) && (as == 0 || as != bs)):
+			return cmp.Compare(af, bf)
+		}
 	}
-	if a.Kind == KindArray && b.Kind == KindArray {
-		return cmp.Compare(len(a.Array), len(b.Array))
+	as, aerr := a.ToPHPString()
+	bs, berr := b.ToPHPString()
+	if aerr != nil || berr != nil { // an object that has no text
+		return 1
 	}
-	as, _ := a.ToPHPString()
-	bs, _ := b.ToPHPString()
 	return strings.Compare(as, bs)
 }
 

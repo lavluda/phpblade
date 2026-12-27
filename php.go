@@ -149,6 +149,11 @@ func (p *parser) end() error {
 }
 
 func (p *parser) statement() ([]Statement, error) {
+	leave, err := p.enter()
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
 	if p.eatOp(";") {
 		return nil, nil
 	}
@@ -472,6 +477,11 @@ type interpreter struct {
 }
 
 func (in *interpreter) run(statements []Statement) error {
+	if in.env.level >= maxLevel {
+		return errTooDeep
+	}
+	in.env.level++
+	defer func() { in.env.level-- }()
 	for i := range statements {
 		if err := in.statement(&statements[i]); err != nil {
 			return err
@@ -671,10 +681,10 @@ func setEntry(entries []Entry, key Key, value Val) []Entry {
 }
 
 func nextKey(entries []Entry) Key {
-	var next int64
+	next, found := int64(0), false
 	for _, e := range entries {
-		if e.Key.IsInt && e.Key.Int >= next {
-			next = e.Key.Int + 1
+		if e.Key.IsInt && (!found || e.Key.Int >= next) {
+			next, found = e.Key.Int+1, true
 		}
 	}
 	return IntKey(next)
@@ -683,6 +693,9 @@ func nextKey(entries []Entry) Key {
 // assign replaces the value at target, a variable, array element or property,
 // with what update makes of the old one. Arrays are copied, as PHP does.
 func assign(target *Expr, scope Scope, env Env, update func(old Val, exists bool) (Val, error)) (Val, error) {
+	if env.level++; env.level > maxLevel {
+		return NullVal(), errTooDeep
+	}
 	switch target.Kind {
 	case ExprVar:
 		name, err := target.variableName(scope, env)
@@ -690,7 +703,7 @@ func assign(target *Expr, scope Scope, env Env, update func(old Val, exists bool
 			return NullVal(), err
 		}
 		old, exists := scope[name]
-		v, err := update(old, exists)
+		v, err := checked(update(old, exists))
 		if err != nil {
 			return NullVal(), err
 		}
@@ -715,7 +728,7 @@ func assign(target *Expr, scope Scope, env Env, update func(old Val, exists bool
 			case KindObject:
 				if s, ok := base.Obj.(Settable); ok && !appending {
 					old, found := base.Obj.Property(key.String())
-					v, err := update(old, found)
+					v, err := checked(update(old, found))
 					result = v
 					s.SetProperty(key.String(), v)
 					return base, err
@@ -729,7 +742,7 @@ func assign(target *Expr, scope Scope, env Env, update func(old Val, exists bool
 				key = nextKey(base.Array)
 			}
 			old, found := base.Get(key)
-			v, err := update(old, found)
+			v, err := checked(update(old, found))
 			if err != nil {
 				return NullVal(), err
 			}
@@ -746,7 +759,7 @@ func assign(target *Expr, scope Scope, env Env, update func(old Val, exists bool
 		var result Val
 		_, err = assign(target.Left, scope, env, func(base Val, _ bool) (Val, error) {
 			old, found, _ := property(base, name)
-			v, err := update(old, found)
+			v, err := checked(update(old, found))
 			if err != nil {
 				return NullVal(), err
 			}
@@ -826,7 +839,11 @@ func (c *closure) Invoke(args []Val) (Val, error) {
 		return NullVal(), NewError("closures are nested too deeply")
 	}
 	*env.calls++
-	defer func() { *env.calls-- }()
+	env.level = *env.current // of the caller, not of where the closure was made
+	defer func() {
+		*env.calls--
+		*env.current = env.level
+	}()
 	scope := maps.Clone(c.captured)
 	if scope == nil {
 		scope = Scope{}

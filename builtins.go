@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"html"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -51,14 +51,31 @@ func entriesOf(v Val) ([]Entry, bool) {
 	return nil, false
 }
 
-func flatten(v Val, out []Val) []Val {
-	if entries, ok := entriesOf(v); ok {
-		for _, e := range entries {
-			out = flatten(e.Val, out)
-		}
-		return out
+// flatten appends the values of v to out, down to a depth; 0 has no limit.
+func flatten(v Val, depth int64, out []Val) []Val {
+	entries, ok := entriesOf(v)
+	if !ok {
+		return append(out, v)
 	}
-	return append(out, v)
+	for _, e := range entries {
+		if _, nested := entriesOf(e.Val); nested && depth != 1 {
+			out = flatten(e.Val, depth-1, out)
+		} else if nested {
+			out = append(out, arrayValues(e.Val)...)
+		} else {
+			out = append(out, e.Val)
+		}
+	}
+	return out
+}
+
+// countAll counts like COUNT_RECURSIVE.
+func countAll(entries []Entry) int {
+	n := len(entries)
+	for _, e := range entries {
+		n += countAll(e.Val.Array)
+	}
+	return n
 }
 
 // stringArgs converts the first n arguments to PHP strings.
@@ -115,10 +132,121 @@ func trimmer(f func(string, string) string) builtin {
 		}
 		cut := " \t\n\r\x00\x0b"
 		if len(args) > 1 {
-			cut = s[1]
+			cut = characterRanges(s[1])
 		}
 		return StrVal(f(s[0], cut)), nil
 	}}
+}
+
+// textToInt is intval($text, $base): the number that text starts with.
+func textToInt(text string, base int64) int64 {
+	digits := strings.TrimLeft(text, " \t\n\r\v\f")
+	sign := ""
+	if digits != "" && (digits[0] == '-' || digits[0] == '+') {
+		sign, digits = digits[:1], digits[1:]
+	}
+	prefix := strings.ToLower(digits[:min(len(digits), 2)])
+	bases := map[string]int64{"0x": 16, "0b": 2}
+	if implied := bases[prefix]; implied != 0 && (base == 0 || base == implied) {
+		base, digits = implied, digits[2:]
+	} else if base == 0 && strings.HasPrefix(digits, "0") {
+		base = 8
+	} else if base == 0 {
+		base = 10
+	}
+	if base < 2 || base > 36 {
+		return 0
+	}
+	end := 0
+	for end < len(digits) {
+		if _, err := strconv.ParseInt(digits[end:end+1], int(base), 64); err != nil {
+			break
+		}
+		end++
+	}
+	n, _ := strconv.ParseInt(sign+digits[:end], int(base), 64) // the nearest limit if it is too large
+	return n
+}
+
+// byteRange is the part of text that an offset and a length select.
+func byteRange(text string, offset, length Val) (start, end int, ok bool) {
+	size := int64(len(text))
+	from, count := ToPHPInt(offset), ToPHPInt(length)
+	if from < 0 {
+		from += size
+	}
+	if from < 0 || from > size {
+		return 0, 0, false
+	}
+	if length.IsNull() {
+		count = size - from
+	} else if count < 0 {
+		count += size - from
+	}
+	return int(from), int(from + count), count >= 0 && count <= size-from
+}
+
+// equal is == or ===.
+func equal(a, b, strict Val) bool {
+	if strict.IsTruthy() {
+		return a.StrictEq(b)
+	}
+	return a.LooseEq(b)
+}
+
+var (
+	lineBreaks = regexp.MustCompile(`[\n\r]+`)
+	lastWord   = regexp.MustCompile(`(.*)\s.*`)
+)
+
+// stripTags is PHP's strip_tags; ok is false for a comment, PHP or a tag in a tag.
+func stripTags(text string) (stripped string, ok bool) {
+	var out strings.Builder
+	for i := 0; i < len(text); i++ {
+		if text[i] != '<' || (i+1 < len(text) && strings.IndexByte(" \t\n\r\v\f", text[i+1]) >= 0) {
+			out.WriteByte(text[i])
+			continue
+		}
+		quote := byte(0)
+		for i++; i < len(text) && (text[i] != '>' || quote != 0); i++ {
+			switch c := text[i]; {
+			case c == quote:
+				quote = 0
+			case quote == 0 && (c == '"' || c == '\''):
+				quote = c
+			case c == '<' || (text[i-1] == '<' && (c == '!' || c == '?')):
+				return "", false
+			}
+		}
+	}
+	return out.String(), true
+}
+
+// widthLimit is rtrim(mb_strimwidth($text, 0, $limit)); cut reports a longer text.
+func widthLimit(text string, limit int) (short string, cut bool) {
+	used, end := 0, len(text)
+	for i, r := range text {
+		if used += columns(r); used > limit {
+			end = min(end, i)
+		}
+	}
+	return strings.TrimRight(text[:end], " \t\n\r\x00\x0b"), used > limit
+}
+
+// characterRanges spells out the `a..z` in what trim() removes.
+func characterRanges(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if i+3 < len(s) && s[i+1:i+3] == ".." && s[i] <= s[i+3] && s[i+3] < utf8.RuneSelf {
+			for c := s[i]; c < s[i+3]; c++ {
+				b.WriteByte(c)
+			}
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func rounder(f func(float64) float64) builtin {
@@ -132,21 +260,40 @@ func rounder(f func(float64) float64) builtin {
 	}}
 }
 
-func upperFirst(s string) string {
-	if s == "" || s[0] < 'a' || s[0] > 'z' {
-		return s
-	}
-	return string(s[0]-'a'+'A') + s[1:]
+// PHP's own string functions know ASCII only, unlike mb_* and Str.
+
+func asciiLower(s string) string {
+	return mapBytes(s, func(c byte) bool { return c >= 'A' && c <= 'Z' })
 }
 
-func ucwords(s string) string {
+func asciiUpper(s string) string {
+	return mapBytes(s, func(c byte) bool { return c >= 'a' && c <= 'z' })
+}
+
+// mapBytes changes the case of the letters for which change is true.
+func mapBytes(s string, change func(byte) bool) string {
+	b := []byte(s)
+	for i, c := range b {
+		if change(c) {
+			b[i] = c ^ 0x20
+		}
+	}
+	return string(b)
+}
+
+func upperFirst(s string) string {
+	n := min(len(s), 1)
+	return asciiUpper(s[:n]) + s[n:]
+}
+
+func ucwords(s, separators string) string {
 	b := []byte(s)
 	start := true
 	for i, c := range b {
 		if start && c >= 'a' && c <= 'z' {
 			b[i] = c - 'a' + 'A'
 		}
-		start = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+		start = strings.IndexByte(separators, c) >= 0
 	}
 	return string(b)
 }
@@ -180,20 +327,38 @@ func substring[T byte | rune](s []T, args []Val) []T {
 		if n < 0 {
 			end = max(len(s)+n, start)
 		} else {
-			end = min(start+n, len(s))
+			end = start + min(n, len(s)-start)
 		}
 	}
 	return s[start:end]
 }
 
-func roundPlaces(x float64, places int) float64 {
-	scale := math.Pow(10, float64(places))
-	scaled := x * scale
-	// Drop binary noise first, so that 1.005 rounds to 1.01 as in PHP.
-	if clean, err := strconv.ParseFloat(strconv.FormatFloat(scaled, 'g', 15, 64), 64); err == nil {
-		scaled = clean
+// roundPlaces is PHP 8.4's round().
+// mode is one of PHP's PHP_ROUND_HALF_UP (1), _DOWN, _EVEN and _ODD (4).
+func roundPlaces(x float64, places int, mode int64) float64 {
+	if x == 0 || math.IsNaN(x) || math.IsInf(x, 0) {
+		return x
 	}
-	return math.Round(scaled) / scale
+	places = min(max(places, -400), 400)
+	scale := math.Pow(10, math.Abs(float64(places)))
+	scaled, unscale := x*scale, func(n float64) float64 { return n / scale }
+	if places < 0 {
+		scaled, unscale = x/scale, func(n float64) float64 { return n * scale }
+	}
+	if math.Abs(scaled) >= 1e16 {
+		return x
+	}
+	// Comparing with the unscaled edge hides binary noise: 1.005 rounds to 1.01.
+	rounded := math.Trunc(scaled)
+	size, half := math.Abs(x), math.Abs(unscale(rounded+math.Copysign(0.5, scaled)))
+	odd := math.Mod(rounded, 2) != 0
+	if size > half || size == half && (mode == 1 || mode == 3 && odd || mode == 4 && !odd) {
+		rounded += math.Copysign(1, scaled)
+	}
+	if rounded == 0 { // the scale can be infinite
+		return rounded
+	}
+	return unscale(rounded)
 }
 
 func numberFormat(args []Val) (Val, error) {
@@ -202,9 +367,13 @@ func numberFormat(args []Val) (Val, error) {
 		return NullVal(), err
 	}
 	x, _ := n.asFloat64()
-	decimals, point, separator := 0, ".", ","
+	places, point, separator := 0, ".", ","
 	if len(args) > 1 {
-		decimals = max(int(ToPHPInt(args[1])), 0)
+		places = int(ToPHPInt(args[1]))
+	}
+	decimals := max(places, 0)
+	if decimals > 500 {
+		return NullVal(), NewError("number_format() with this many decimals is not supported")
 	}
 	s, err := stringArgs(args, 4)
 	if err != nil {
@@ -216,8 +385,14 @@ func numberFormat(args []Val) (Val, error) {
 	if len(args) > 3 && !args[3].IsNull() {
 		separator = s[3]
 	}
-	rounded := roundPlaces(x, decimals)
+	rounded := roundPlaces(x, places, 1)
+	if math.IsInf(rounded, 0) || math.IsNaN(rounded) {
+		return StrVal(strings.ToLower(phpFloat(rounded))), nil
+	}
 	text := strconv.FormatFloat(math.Abs(rounded), 'f', decimals, 64)
+	if n.Kind == KindInt && places >= 0 { // a float does not hold every integer
+		text = strconv.FormatUint(magnitude(n.Int), 10) + "." + strings.Repeat("0", decimals)
+	}
 	whole, fraction, _ := strings.Cut(text, ".")
 	var b strings.Builder
 	if rounded < 0 {
@@ -238,6 +413,7 @@ func numberFormat(args []Val) (Val, error) {
 // phpSprintf mirrors PHP sprintf for %s %d %i %u %f %F %e %x %X %o %b %c %%,
 // with flags, width, precision and positions such as %2$s.
 func phpSprintf(format string, args []Val) (string, error) {
+	const maxWidth = 1 << 20
 	var out strings.Builder
 	next := 0
 	for i := 0; i < len(format); i++ {
@@ -286,7 +462,7 @@ func phpSprintf(format string, args []Val) (string, error) {
 		number := func() int {
 			n := 0
 			for i < len(format) && format[i] >= '0' && format[i] <= '9' {
-				n = n*10 + int(format[i]-'0')
+				n = min(n*10+int(format[i]-'0'), maxWidth+1)
 				i++
 			}
 			return n
@@ -295,6 +471,12 @@ func phpSprintf(format string, args []Val) (string, error) {
 		if i < len(format) && format[i] == '.' {
 			i++
 			precision = number()
+		}
+		if width > maxWidth || precision > maxWidth {
+			return "", NewError("A number in the format of sprintf() is too large")
+		}
+		if i < len(format) && format[i] == 'l' {
+			i++
 		}
 		if i >= len(format) {
 			return "", NewError("Missing format specifier at end of string")
@@ -318,25 +500,35 @@ func phpSprintf(format string, args []Val) (string, error) {
 				s = s[:precision]
 			}
 			text = s
-		case 'd', 'i', 'u':
+		case 'd', 'i':
 			text = strconv.FormatInt(ToPHPInt(arg), 10)
-		case 'f', 'F', 'e':
-			n, err := toNumber(arg)
+		case 'u':
+			text = strconv.FormatUint(uint64(ToPHPInt(arg)), 10)
+		case 'f', 'F', 'e', 'E':
+			f, err := castValue(CastFloat, arg)
 			if err != nil {
 				return "", err
 			}
-			x, _ := n.asFloat64()
 			if precision < 0 {
 				precision = 6
 			}
-			fmtByte := verb
-			if verb == 'F' {
-				fmtByte = 'f'
+			if precision > 53 {
+				return "", NewError("sprintf() supports at most 53 digits")
 			}
-			if fmtByte == 'f' {
-				x = roundPlaces(x, precision)
+			if f.Float == 0 {
+				f.Float = 0 // PHP prints no sign for -0
 			}
-			text = strconv.FormatFloat(x, fmtByte, precision, 64)
+			switch x := f.Float; {
+			case math.IsInf(x, 0) || math.IsNaN(x):
+				text = phpFloat(x)
+			case verb == 'f' || verb == 'F':
+				text = strconv.FormatFloat(x, 'f', precision, 64)
+			default: // the exponent has no leading zero in PHP
+				text = strconv.FormatFloat(x, verb, precision, 64)
+				if zero := len(text) - 2; text[zero] == '0' {
+					text = text[:zero] + text[zero+1:]
+				}
+			}
 		case 'x', 'X', 'o', 'b':
 			base := map[byte]int{'x': 16, 'X': 16, 'o': 8, 'b': 2}[verb]
 			text = strconv.FormatUint(uint64(ToPHPInt(arg)), base)
@@ -348,14 +540,18 @@ func phpSprintf(format string, args []Val) (string, error) {
 		default:
 			return "", NewError(fmt.Sprintf("Unknown format specifier \"%c\"", verb))
 		}
-		if plus && strings.IndexByte("difFe", format[i]) >= 0 && !strings.HasPrefix(text, "-") {
+		signed := strings.IndexByte("difFeE", format[i]) >= 0
+		if plus && signed && !strings.HasPrefix(text, "-") {
 			text = "+" + text
 		}
 		if fill := width - len(text); fill > 0 {
 			switch {
 			case left:
-				text += strings.Repeat(" ", fill)
-			case pad == '0' && (strings.HasPrefix(text, "-") || strings.HasPrefix(text, "+")):
+				if pad == '0' && strings.IndexByte("diu", format[i]) >= 0 {
+					pad = ' ' // zeros would change the integer
+				}
+				text += strings.Repeat(string([]byte{pad}), fill)
+			case signed && pad == '0' && (strings.HasPrefix(text, "-") || strings.HasPrefix(text, "+")):
 				text = text[:1] + strings.Repeat("0", fill) + text[1:]
 			default:
 				text = strings.Repeat(string([]byte{pad}), fill) + text
@@ -379,19 +575,14 @@ func jsonEncode(b *strings.Builder, v Val, flags int64, depth int) error {
 	case KindInt:
 		b.WriteString(strconv.FormatInt(v.Int, 10))
 	case KindFloat:
-		raw, err := json.Marshal(v.Float)
-		if err != nil {
+		if math.IsInf(v.Float, 0) || math.IsNaN(v.Float) {
 			return NewError("json_encode(): Inf and NaN cannot be JSON encoded")
 		}
-		b.Write(raw)
+		b.WriteString(floatText(strconv.FormatFloat(v.Float, 'e', -1, 64), 17, "e"))
 	case KindStr:
 		jsonString(b, v.Str, flags)
 	case KindDate:
-		s, err := v.Date.Format("Y-m-d H:i:s")
-		if err != nil {
-			return err
-		}
-		jsonString(b, s, flags)
+		jsonString(b, v.Date.Time.UTC().Format("2006-01-02T15:04:05.000000Z"), flags)
 	case KindArray:
 		isList := true
 		for i, e := range v.Array {
@@ -453,6 +644,14 @@ func jsonEncode(b *strings.Builder, v Val, flags int64, depth int) error {
 		b.WriteString("{}")
 	}
 	return nil
+}
+
+func jsonPretty(text string) (string, error) {
+	var out bytes.Buffer
+	if err := json.Indent(&out, []byte(text), "", "    "); err != nil {
+		return "", NewError("json_encode(): " + err.Error())
+	}
+	return out.String(), nil
 }
 
 func jsonString(b *strings.Builder, s string, flags int64) {
@@ -571,13 +770,24 @@ func escapeValue(v Val, env Env) (string, error) {
 	return Escape(text), nil
 }
 
+var lineBreak = regexp.MustCompile(`\r\n|\n\r|\n|\r`)
+
 var builtins map[string]builtin
+
+// notSupported reports an argument that would change the result here: ignoring it
+// would print something wrong.
+func notSupported(function string, argument int) error {
+	return NewError(fmt.Sprintf("%s(): argument %d is not supported", function, argument))
+}
 
 func init() {
 	count := builtin{1, func(args []Val, _ Env) (Val, error) {
 		entries, ok := entriesOf(args[0])
 		if !ok {
 			return NullVal(), NewError("count(): Argument #1 ($value) must be of type Countable|array")
+		}
+		if arg(args, 1).IsTruthy() {
+			return IntVal(int64(countAll(entries))), nil
 		}
 		return IntVal(int64(len(entries))), nil
 	}}
@@ -593,7 +803,10 @@ func init() {
 		if err != nil {
 			return NullVal(), err
 		}
-		entries, _ := entriesOf(pieces)
+		entries, ok := entriesOf(pieces)
+		if !ok {
+			return NullVal(), NewError("implode(): an argument must be of type array")
+		}
 		parts := make([]string, len(entries))
 		for i, e := range entries {
 			if parts[i], err = e.Val.ToPHPString(); err != nil {
@@ -635,50 +848,74 @@ func init() {
 		"array_key_exists": keyExists, "key_exists": keyExists,
 		"max": extreme(1), "min": extreme(-1),
 
-		"strtolower":    onString(strings.ToLower),
-		"strtoupper":    onString(strings.ToUpper),
+		"strtolower":    onString(asciiLower),
+		"strtoupper":    onString(asciiUpper),
 		"mb_strtolower": onString(strings.ToLower),
 		"mb_strtoupper": onString(strings.ToUpper),
 		"ucfirst":       onString(upperFirst),
 		"lcfirst": onString(func(s string) string {
-			r, n := utf8.DecodeRuneInString(s)
-			if n == 0 {
-				return s
-			}
-			return string(unicode.ToLower(r)) + s[n:]
+			n := min(len(s), 1)
+			return asciiLower(s[:n]) + s[n:]
 		}),
-		"ucwords":       onString(ucwords),
+		"ucwords": {1, func(args []Val, _ Env) (Val, error) {
+			s, err := stringArgs(args, 2)
+			if err != nil {
+				return NullVal(), err
+			}
+			if len(args) < 2 {
+				s[1] = " \t\r\n\f\v"
+			}
+			return StrVal(ucwords(s[0], s[1])), nil
+		}},
 		"urlencode":     onString(func(s string) string { return urlEncode(s, false) }),
 		"rawurlencode":  onString(func(s string) string { return urlEncode(s, true) }),
 		"base64_encode": onString(func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }),
-		"nl2br": onString(func(s string) string {
-			return strings.ReplaceAll(s, "\n", "<br />\n")
-		}),
+		"nl2br": {1, func(args []Val, _ Env) (Val, error) {
+			s, err := args[0].ToPHPString()
+			tag := "<br />"
+			if len(args) > 1 && !args[1].IsTruthy() {
+				tag = "<br>"
+			}
+			return StrVal(lineBreak.ReplaceAllString(s, tag+"$0")), err
+		}},
 		"trim":  trimmer(strings.Trim),
 		"ltrim": trimmer(strings.TrimLeft),
 		"rtrim": trimmer(strings.TrimRight),
 
 		"strlen":    onStrings(1, func(s []string) Val { return IntVal(int64(len(s[0]))) }),
 		"mb_strlen": onStrings(1, func(s []string) Val { return IntVal(int64(utf8.RuneCountInString(s[0]))) }),
-		"strpos": onStrings(2, func(s []string) Val {
-			if i := strings.Index(s[0], s[1]); i >= 0 {
-				return IntVal(int64(i))
+		"strpos": {2, func(args []Val, _ Env) (Val, error) {
+			s, err := stringArgs(args, 2)
+			if err != nil {
+				return NullVal(), err
 			}
-			return BoolVal(false)
-		}),
-		"substr_count": onStrings(2, func(s []string) Val {
-			if s[1] == "" {
-				return IntVal(0)
+			start, _, ok := byteRange(s[0], arg(args, 2), NullVal())
+			if !ok {
+				return NullVal(), NewError("strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)")
 			}
-			return IntVal(int64(strings.Count(s[0], s[1])))
-		}),
+			if i := strings.Index(s[0][start:], s[1]); i >= 0 {
+				return IntVal(int64(start + i)), nil
+			}
+			return BoolVal(false), nil
+		}},
+		"substr_count": {2, func(args []Val, _ Env) (Val, error) {
+			s, err := stringArgs(args, 2)
+			if err != nil || s[1] == "" {
+				return IntVal(0), err
+			}
+			start, end, ok := byteRange(s[0], arg(args, 2), arg(args, 3))
+			if !ok {
+				return NullVal(), NewError("substr_count(): the offset or length must be contained in argument #1 ($haystack)")
+			}
+			return IntVal(int64(strings.Count(s[0][start:end], s[1]))), nil
+		}},
 		"str_contains":    onStrings(2, func(s []string) Val { return BoolVal(strings.Contains(s[0], s[1])) }),
 		"str_starts_with": onStrings(2, func(s []string) Val { return BoolVal(strings.HasPrefix(s[0], s[1])) }),
 		"str_ends_with":   onStrings(2, func(s []string) Val { return BoolVal(strings.HasSuffix(s[0], s[1])) }),
 		"str_repeat": {2, func(args []Val, _ Env) (Val, error) {
 			s, err := args[0].ToPHPString()
 			n := ToPHPInt(args[1])
-			if err != nil || n < 0 || n*int64(len(s)) > 1<<24 {
+			if err != nil || n < 0 || (s != "" && n > int64(1<<24/len(s))) {
 				return NullVal(), NewError("str_repeat(): invalid arguments")
 			}
 			return StrVal(strings.Repeat(s, int(n))), nil
@@ -698,6 +935,9 @@ func init() {
 			return StrVal(string(substring([]rune(s), args))), nil
 		}},
 		"str_replace": {3, func(args []Val, _ Env) (Val, error) {
+			if len(args) > 3 { // a variable that receives the count
+				return NullVal(), notSupported("str_replace", 4)
+			}
 			subject, err := args[2].ToPHPString()
 			if err != nil {
 				return NullVal(), err
@@ -734,7 +974,16 @@ func init() {
 			if err != nil || s[0] == "" {
 				return NullVal(), NewError("explode(): Argument #1 ($separator) cannot be empty")
 			}
-			return listOfStrings(strings.Split(s[1], s[0])), nil
+			parts := strings.Split(s[1], s[0])
+			if len(args) > 2 {
+				switch limit := ToPHPInt(args[2]); {
+				case limit < 0:
+					parts = parts[:max(int64(len(parts))+limit, 0)]
+				case limit < int64(len(parts)):
+					parts = strings.SplitN(s[1], s[0], int(max(limit, 1)))
+				}
+			}
+			return listOfStrings(parts), nil
 		}},
 		"sprintf": {1, func(args []Val, _ Env) (Val, error) {
 			format, err := args[0].ToPHPString()
@@ -755,7 +1004,13 @@ func init() {
 			if len(args) > 1 {
 				places = int(ToPHPInt(args[1]))
 			}
-			return FloatVal(roundPlaces(x, places)), nil
+			mode := int64(1)
+			if len(args) > 2 {
+				if mode = ToPHPInt(args[2]); mode < 1 || mode > 4 {
+					return NullVal(), notSupported("round", 3)
+				}
+			}
+			return FloatVal(roundPlaces(x, places, mode)), nil
 		}},
 		"floor": rounder(math.Floor),
 		"ceil":  rounder(math.Ceil),
@@ -764,12 +1019,20 @@ func init() {
 			if err != nil {
 				return NullVal(), err
 			}
+			if n.Kind == KindInt && n.Int < 0 {
+				return arithmetic("*", n, IntVal(-1))
+			}
 			if n.Kind == KindInt {
-				return IntVal(max(n.Int, -n.Int)), nil
+				return n, nil
 			}
 			return FloatVal(math.Abs(n.Float)), nil
 		}},
-		"intval":  {1, func(args []Val, _ Env) (Val, error) { return IntVal(ToPHPInt(args[0])), nil }},
+		"intval": {1, func(args []Val, _ Env) (Val, error) {
+			if len(args) > 1 && args[0].Kind == KindStr && ToPHPInt(args[1]) != 10 {
+				return IntVal(textToInt(args[0].Str, ToPHPInt(args[1]))), nil
+			}
+			return IntVal(ToPHPInt(args[0])), nil
+		}},
 		"strval":  onString(func(s string) string { return s }),
 		"boolval": {1, func(args []Val, _ Env) (Val, error) { return BoolVal(args[0].IsTruthy()), nil }},
 
@@ -799,15 +1062,23 @@ func init() {
 			return BoolVal(false), nil
 		}},
 		"array_keys": {1, func(args []Val, _ Env) (Val, error) {
-			entries, _ := entriesOf(args[0])
-			keys := make([]Val, len(entries))
-			for i, e := range entries {
-				keys[i] = keyToVal(e.Key)
+			entries, err := callbackArray(args[0])
+			if err != nil {
+				return NullVal(), err
+			}
+			keys := make([]Val, 0, len(entries))
+			for _, e := range entries {
+				if len(args) < 2 || equal(e.Val, args[1], arg(args, 2)) {
+					keys = append(keys, keyToVal(e.Key))
+				}
 			}
 			return list(keys), nil
 		}},
 		"array_values": {1, func(args []Val, _ Env) (Val, error) {
-			entries, _ := entriesOf(args[0])
+			entries, err := callbackArray(args[0])
+			if err != nil {
+				return NullVal(), err
+			}
 			return list(arrayValues(ArrayVal(entries))), nil
 		}},
 		"array_key_first": {1, func(args []Val, _ Env) (Val, error) {
@@ -848,23 +1119,23 @@ func init() {
 			}
 			return ArrayVal(out), nil
 		}},
-		"array_flatten": {1, func(args []Val, _ Env) (Val, error) { return list(flatten(args[0], nil)), nil }},
+		"array_flatten": {1, func(args []Val, _ Env) (Val, error) { return list(flatten(args[0], ToPHPInt(arg(args, 1)), nil)), nil }},
 
 		"json_encode": {1, func(args []Val, _ Env) (Val, error) {
 			var flags int64
 			if len(args) > 1 {
 				flags = ToPHPInt(args[1])
 			}
+			if !arg(args, 2).IsNull() && int64(args[0].nested) > ToPHPInt(args[2]) {
+				return NullVal(), NewError("json_encode(): maximum stack depth exceeded")
+			}
 			var b strings.Builder
 			if err := jsonEncode(&b, args[0], flags, 0); err != nil {
 				return NullVal(), err
 			}
 			if flags&128 != 0 {
-				var pretty bytes.Buffer
-				if err := json.Indent(&pretty, []byte(b.String()), "", "    "); err != nil {
-					return NullVal(), NewError("json_encode(): " + err.Error())
-				}
-				return StrVal(pretty.String()), nil
+				pretty, err := jsonPretty(b.String())
+				return StrVal(pretty), err
 			}
 			return StrVal(b.String()), nil
 		}},
@@ -875,8 +1146,36 @@ func init() {
 			out, err := escapeValue(args[0], env)
 			return StrVal(out), err
 		}},
-		"htmlspecialchars": onString(Escape),
-		"addslashes":       onString(strings.NewReplacer(`\`, `\\`, `'`, `\'`, `"`, `\"`, "\x00", `\0`).Replace),
+		"htmlspecialchars": {1, func(args []Val, _ Env) (Val, error) {
+			s, err := args[0].ToPHPString()
+			if err != nil {
+				return NullVal(), err
+			}
+			flags := int64(3)
+			if len(args) > 1 {
+				flags = ToPHPInt(args[1])
+			}
+			double, single, apostrophe := flags&2 != 0, flags&1 != 0, "&#039;"
+			if document := flags & 48; document == 16 || document == 48 { // ENT_XML1, ENT_HTML5
+				apostrophe = "&apos;"
+			}
+			if len(args) > 3 && !args[3].IsTruthy() {
+				if strings.ContainsAny(s, `'"`) && !(double && single && apostrophe == "&#039;") {
+					return NullVal(), NewError("htmlspecialchars(): these flags are not supported")
+				}
+				return StrVal(EscapeOnce(s)), nil
+			}
+			s = Escape(s)
+			if !single {
+				apostrophe = "'"
+			}
+			s = strings.ReplaceAll(s, "&#039;", apostrophe)
+			if !double {
+				s = strings.ReplaceAll(s, "&quot;", `"`)
+			}
+			return StrVal(s), nil
+		}},
+		"addslashes": onString(strings.NewReplacer(`\`, `\\`, `'`, `\'`, `"`, `\"`, "\x00", `\0`).Replace),
 		"basename": {1, func(args []Val, _ Env) (Val, error) {
 			s, err := stringArgs(args, 2)
 			if err != nil {
@@ -905,14 +1204,18 @@ func init() {
 			if err != nil {
 				return NullVal(), err
 			}
-			if strings.EqualFold(text, "now") {
+			if strings.EqualFold(strings.TrimSpace(text), "now") {
+				if base := arg(args, 1); !base.IsNull() {
+					return IntVal(ToPHPInt(base)), nil
+				}
 				return IntVal(env.Now.Time.Unix()), nil
 			}
 			d, err := ParseDate(text)
-			if err != nil {
+			// false would print 1970 for a format that only PHP reads.
+			if err != nil && !phpReadsDate(text) {
 				return BoolVal(false), nil
 			}
-			return IntVal(d.Time.Unix()), nil
+			return IntVal(d.Time.Unix()), err
 		}},
 		"date": {1, func(args []Val, env Env) (Val, error) {
 			format, err := args[0].ToPHPString()
@@ -951,16 +1254,25 @@ func init() {
 
 // builtinStatics are keyed by the class name without its namespace.
 var builtinStatics = map[string]builtin{
-	"Carbon::now":   {0, func(_ []Val, env Env) (Val, error) { return DateVal(env.Now), nil }},
+	"Carbon::now": {0, func(args []Val, env Env) (Val, error) {
+		now, err := nowIn(args, env)
+		return DateVal(now), err
+	}},
 	"Carbon::parse": {0, parseCarbon},
 	"View::hasSection": {1, func(args []Val, env Env) (Val, error) {
 		name, err := args[0].ToPHPString()
 		return BoolVal(env.state != nil && env.state.has(name)), err
 	}},
-	"Str::lower":    onString(strings.ToLower),
-	"Str::upper":    onString(strings.ToUpper),
-	"Str::ucfirst":  onString(upperFirst),
-	"Str::contains": onStrings(2, func(s []string) Val { return BoolVal(s[1] != "" && strings.Contains(s[0], s[1])) }),
+	"Str::lower":   onString(strings.ToLower),
+	"Str::upper":   onString(strings.ToUpper),
+	"Str::ucfirst": onString(mbUpperFirst),
+	"Str::contains": {2, func(args []Val, _ Env) (Val, error) {
+		s, err := stringArgs(args, 2)
+		if err == nil && arg(args, 2).IsTruthy() {
+			s[0], s[1] = strings.ToLower(s[0]), strings.ToLower(s[1])
+		}
+		return BoolVal(err == nil && s[1] != "" && strings.Contains(s[0], s[1])), err
+	}},
 	"Str::startsWith": onStrings(2, func(s []string) Val {
 		return BoolVal(s[1] != "" && strings.HasPrefix(s[0], s[1]))
 	}),
@@ -986,17 +1298,31 @@ var builtinStatics = map[string]builtin{
 		}
 		limit, end := 100, "..."
 		if len(args) > 1 {
-			limit = max(int(ToPHPInt(args[1])), 0)
+			if limit = int(ToPHPInt(args[1])); limit < 0 {
+				return NullVal(), NewError("Str::limit() needs a positive limit")
+			}
 		}
 		if len(args) > 2 {
 			if end, err = args[2].ToPHPString(); err != nil {
 				return NullVal(), err
 			}
 		}
-		if r := []rune(s); len(r) > limit {
-			s = strings.TrimRight(string(r[:limit]), " \t\n\r") + end
+		short, cut := widthLimit(s, limit)
+		if !cut {
+			return StrVal(s), nil
 		}
-		return StrVal(s), nil
+		if arg(args, 3).IsTruthy() { // $preserveWords
+			stripped, ok := stripTags(s)
+			if !ok {
+				return NullVal(), notSupported("Str::limit", 4)
+			}
+			text := []rune(phpTrim(lineBreaks.ReplaceAllString(stripped, " ")))
+			short, _ = widthLimit(string(text), limit)
+			if limit >= len(text) || text[limit] != ' ' {
+				short = lastWord.ReplaceAllString(short, "$1")
+			}
+		}
+		return StrVal(short + end), nil
 	}},
-	"Arr::flatten": {1, func(args []Val, _ Env) (Val, error) { return list(flatten(args[0], nil)), nil }},
+	"Arr::flatten": {1, func(args []Val, _ Env) (Val, error) { return list(flatten(args[0], ToPHPInt(arg(args, 1)), nil)), nil }},
 }

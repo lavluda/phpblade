@@ -1,14 +1,46 @@
 package blade
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
 )
 
-// dataGet reads a "dot.separated" path from nested arrays and objects.
+// dataGet reads a "dot.separated" path from nested arrays and objects, where `*`
+// is every item, and {first} and {last} are one of them.
 func dataGet(v Val, path string) (Val, bool) {
-	for _, segment := range strings.Split(path, ".") {
+	segments := strings.Split(path, ".")
+	for i, segment := range segments {
+		entries, _ := entriesOf(v)
+		switch {
+		case segment == "*":
+			if _, ok := entriesOf(v); !ok {
+				return NullVal(), false
+			}
+			rest := segments[i+1:]
+			items := arrayValues(ArrayVal(entries))
+			if len(rest) == 0 {
+				return list(items), true
+			}
+			for n := range items {
+				items[n], _ = dataGet(items[n], strings.Join(rest, "."))
+			}
+			if slices.Contains(rest, "*") { // one list, not a list of lists
+				var lists [][]Entry
+				for _, item := range items {
+					lists = append(lists, item.Array)
+				}
+				return ArrayVal(mergeEntries(lists...)), true
+			}
+			return list(items), true
+		case segment == "{first}" && len(entries) > 0:
+			v = entries[0].Val
+			continue
+		case segment == "{last}" && len(entries) > 0:
+			v = entries[len(entries)-1].Val
+			continue
+		}
 		next, found, _ := property(v, segment)
 		if !found {
 			return NullVal(), false
@@ -102,9 +134,9 @@ func matcher(args []Val) (func(Val, Key) (bool, error), error) {
 		case "<=":
 			return compareValues(item, want) <= 0, nil
 		case ">":
-			return compareValues(item, want) > 0, nil
+			return compareValues(want, item) < 0, nil
 		case ">=":
-			return compareValues(item, want) >= 0, nil
+			return compareValues(want, item) <= 0, nil
 		}
 		return false, NewError("Unsupported operator " + operator)
 	}, nil
@@ -139,7 +171,7 @@ func sliceEntries(entries []Entry, offset, length int) []Entry {
 		offset = max(len(entries)+offset, 0)
 	}
 	offset = min(offset, len(entries))
-	end := offset + length
+	end := offset + min(length, len(entries))
 	if length < 0 {
 		end = len(entries) + length
 	}
@@ -243,9 +275,9 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 		slices.Reverse(reversed)
 		return ArrayVal(reversed), nil
 	case "toJson":
-		return callFunction("json_encode", []Val{target}, env)
+		return callFunction("json_encode", append([]Val{target}, args...), env)
 	case "flatten":
-		return list(flatten(target, nil)), nil
+		return list(flatten(target, ToPHPInt(arg(args, 0)), nil)), nil
 	case "implode":
 		glue, items := arg(args, 0), values
 		_, isCallback := callable(arg(args, 0))
@@ -285,6 +317,25 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 		}
 		return arithmetic("/", total, IntVal(int64(len(items))))
 	case "unique":
+		if arg(args, 0).IsNull() && !arg(args, 1).IsTruthy() {
+			// array_unique($items, SORT_REGULAR): sort, then drop what equals the one before.
+			order := sortedOrder(values, compareValues)
+			drop := make([]bool, len(values))
+			for i, last := 1, 0; i < len(order); i++ {
+				if values[order[last]].LooseEq(values[order[i]]) {
+					drop[order[i]] = true
+				} else {
+					last = i
+				}
+			}
+			out := []Entry{}
+			for i, e := range entries {
+				if !drop[i] {
+					out = append(out, e)
+				}
+			}
+			return ArrayVal(out), nil
+		}
 		items, err := retrieved(arg(args, 0))
 		if err != nil {
 			return NullVal(), err
@@ -292,34 +343,70 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 		out := []Entry{}
 		seen := []Val{}
 		for i, v := range items {
-			if !slices.ContainsFunc(seen, v.LooseEq) {
+			same := v.LooseEq
+			if arg(args, 1).IsTruthy() {
+				same = v.StrictEq
+			}
+			if !slices.ContainsFunc(seen, same) {
 				seen = append(seen, v)
 				out = append(out, entries[i])
 			}
 		}
 		return ArrayVal(out), nil
 	case "sort", "sortDesc", "sortBy", "sortByDesc":
-		items, err := retrieved(arg(args, 0))
+		by, flags, sign := arg(args, 0), arg(args, 1), 1
+		if method == "sortDesc" || (method == "sort" && by.Kind == KindInt) {
+			by, flags = NullVal(), by
+		}
+		if flags.IsTruthy() { // SORT_REGULAR is 0
+			return NullVal(), NewError(method + "(): sort flags are not supported")
+		}
+		if strings.HasSuffix(method, "Desc") || (method == "sortBy" && arg(args, 2).IsTruthy()) {
+			sign = -1
+		}
+		comparator, isComparator := callable(by)
+		if isComparator = isComparator && method == "sort"; isComparator {
+			by = NullVal()
+		} else if method == "sort" && !by.IsNull() {
+			return NullVal(), NewError("sort() needs a closure")
+		}
+		items, err := retrieved(by)
 		if err != nil {
 			return NullVal(), err
 		}
-		order := make([]int, len(entries))
-		for i := range order {
-			order[i] = i
+		order := sortedOrder(items, func(a, b Val) int {
+			if !isComparator {
+				return sign * compareValues(a, b)
+			}
+			result, failed := comparator.Invoke([]Val{a, b})
+			if failed == nil && result.Kind == KindBool && !result.Bool {
+				// Like PHP: false is "not greater", so ask the other way round.
+				result, failed = comparator.Invoke([]Val{b, a})
+				result = IntVal(-ToPHPInt(result))
+			}
+			if failed != nil {
+				err = failed
+			}
+			return cmp.Compare(ToPHPInt(result), 0)
+		})
+		if err != nil {
+			return NullVal(), err
 		}
-		sign := 1
-		if strings.HasSuffix(method, "Desc") {
-			sign = -1
-		}
-		slices.SortStableFunc(order, func(a, b int) int { return sign * compareValues(items[a], items[b]) })
 		out := make([]Entry, len(order))
 		for i, from := range order {
 			out[i] = entries[from]
 		}
 		return ArrayVal(out), nil
 	case "sortKeys":
+		if arg(args, 0).IsTruthy() {
+			return NullVal(), NewError("sortKeys(): sort flags are not supported")
+		}
+		sign := 1
+		if arg(args, 1).IsTruthy() { // $descending
+			sign = -1
+		}
 		out := slices.Clone(entries)
-		slices.SortStableFunc(out, func(a, b Entry) int { return compareValues(keyToVal(a.Key), keyToVal(b.Key)) })
+		slices.SortStableFunc(out, func(a, b Entry) int { return sign * compareValues(keyToVal(a.Key), keyToVal(b.Key)) })
 		return ArrayVal(out), nil
 	case "filter", "reject":
 		if len(args) == 0 {
@@ -384,7 +471,7 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 		get := retriever(args[0])
 		out, err := filterEntries(entries, func(v Val, k Key) (bool, error) {
 			item, err := get(v, k)
-			in := slices.ContainsFunc(wanted, func(w Entry) bool { return item.LooseEq(w.Val) })
+			in := slices.ContainsFunc(wanted, func(w Entry) bool { return equal(item, w.Val, arg(args, 2)) })
 			return in == (method == "whereIn"), err
 		})
 		return ArrayVal(out), err
@@ -446,7 +533,11 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 				continue
 			}
 			group, _ := ArrayVal(out).Get(k)
-			out = setEntry(out, k, ArrayVal(setEntry(group.Array, IntKey(int64(len(group.Array))), e.Val)))
+			at := IntKey(int64(len(group.Array)))
+			if arg(args, 1).IsTruthy() { // $preserveKeys
+				at = e.Key
+			}
+			out = setEntry(out, k, ArrayVal(setEntry(group.Array, at, e.Val)))
 		}
 		return ArrayVal(out), nil
 	case "take":
@@ -466,7 +557,11 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 		}
 		var chunks []Val
 		for i := 0; i < len(entries); i += size {
-			chunks = append(chunks, ArrayVal(sliceEntries(entries, i, size)))
+			chunk := ArrayVal(sliceEntries(entries, i, size))
+			if len(args) > 1 && !args[1].IsTruthy() { // $preserveKeys
+				chunk = list(arrayValues(chunk))
+			}
+			chunks = append(chunks, chunk)
 		}
 		return list(chunks), nil
 	case "merge", "concat":
@@ -495,7 +590,11 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 		return ArrayVal(out), err
 	case "search":
 		for _, e := range entries {
-			if e.Val.LooseEq(args[0]) {
+			same := e.Val.LooseEq
+			if arg(args, 1).IsTruthy() {
+				same = e.Val.StrictEq
+			}
+			if same(args[0]) {
 				return keyToVal(e.Key), nil
 			}
 		}
@@ -505,6 +604,18 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 }
 
 // mergeKeys numbers values appended after the entries of an array.
+// sortedOrder is the order that sorting values gives, by position. PHP compares
+// neighbours from left to right and Go from right to left, which matters when
+// compare does not order the values, as '10' < '9a' < '9e0' < '10'.
+func sortedOrder(values []Val, compare func(a, b Val) int) []int {
+	order := make([]int, len(values))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return -compare(values[b], values[a]) })
+	return order
+}
+
 func mergeKeys(entries []Entry, values []Val) []Entry {
 	next := nextKey(entries).Int
 	out := make([]Entry, len(values))

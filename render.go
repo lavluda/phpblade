@@ -90,7 +90,7 @@ func (r *Renderer) Render(view string, data Scope) (string, error) {
 	maps.Copy(scope, data)
 	run := &run{Renderer: r, env: r.env, state: state}
 	run.env.state = state
-	run.env.calls = new(int)
+	run.env.calls, run.env.current = new(int), new(int)
 	if _, ok := run.env.Statics["View::exists"]; !ok {
 		statics := maps.Clone(run.env.Statics)
 		if statics == nil {
@@ -111,7 +111,10 @@ func (r *Renderer) Render(view string, data Scope) (string, error) {
 
 // Template returns the compiled view, with the custom directives of the
 // Renderer. It reports syntax that cannot be rendered without rendering.
-func (r *Renderer) Template(view string) (*Template, error) {
+func (r *Renderer) Template(view string) (*Template, error) { return r.template(view, 0) }
+
+// template compiles a view when the program is already at this level of nesting.
+func (r *Renderer) template(view string, level int) (*Template, error) {
 	name := stripNamespace(view)
 	if tpl, ok := r.templates[name]; ok {
 		return tpl, nil
@@ -120,7 +123,7 @@ func (r *Renderer) Template(view string) (*Template, error) {
 	if !ok {
 		return nil, NewError(fmt.Sprintf("View [%s] not found.", name))
 	}
-	tpl, err := CompileWith(source, Options{
+	tpl, err := compile(source, level, Options{
 		Directives: slices.Collect(maps.Keys(r.env.Directives)),
 		Conditions: slices.Collect(maps.Keys(r.env.Conditions)),
 	})
@@ -141,7 +144,7 @@ type run struct {
 }
 
 func (r *run) view(name string, scope Scope) (string, error) {
-	tpl, err := r.Template(name)
+	tpl, err := r.template(name, r.env.level)
 	if err != nil {
 		return "", err
 	}
@@ -171,7 +174,9 @@ func (r *run) view(name string, scope Scope) (string, error) {
 		if err := r.merge(scope, tpl.ExtendsData); err != nil {
 			return "", wrap(err, name)
 		}
-		out.WriteByte('\n')
+		if !tpl.endsInTag {
+			out.WriteByte('\n')
+		}
 		parentOut, err := r.view(parent, scope)
 		if err != nil {
 			return "", err
@@ -253,6 +258,11 @@ func (r *run) name(node *Node, scope Scope) (string, error) {
 }
 
 func (r *run) nodes(nodes []Node, scope Scope, out *strings.Builder) error {
+	if r.env.level >= maxLevel {
+		return errTooDeep
+	}
+	r.env.level++
+	defer func() { r.env.level-- }()
 	for i := range nodes {
 		if err := r.node(&nodes[i], scope, out); err != nil {
 			return err
