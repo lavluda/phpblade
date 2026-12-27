@@ -366,4 +366,124 @@ B,
     'escape dynamic text' => ['main' => '<x-dynamic-component component="o" a="{{ \'<\' }}" b="&amp;" c="{!! $plain !!}" />', 'components.o' => '<i {{ $attributes }}>'],
     'escape flags' => ['main' => '<i @checked($plain) @selected("\"") @disabled(0) @readonly("0") @required([1])>'],
     'escape scripts' => ['main' => '<i a="@js("\"<&\'")" b=\'@json("\"<&\'")\' c="{{ Js::from(["\"" => "<"]) }}">'],
+    // PHP's own rules for numbers, comparison and strings.
+    'php floats' => ['main' => <<<'B'
+{{ 10 / 3 }} {{ 0.1 + 0.2 }} {{ 1 / 100000 }} {{ 0.0001 }} {{ 100000000000000.0 }} {{ 123456789012345.0 }} {{ -1 * 0.0 }}
+{!! json_encode([10 / 3, 1 / 100000, 123456789012345680000.0, 100000000000000000.0, 1.0]) !!}
+B],
+    'php integer overflow' => ['main' => <<<'B'
+{{ 9223372036854775807 + 1 }} {{ -9223372036854775807 - 2 }} {{ 4611686018427387904 * 2 }} {{ 4611686018427387904 * -2 }} {{ 9223372036854775807 * -1 }}
+{{ (-9223372036854775807 - 1) / -1 }} {{ (-9223372036854775807 - 1) % -1 }} {{ abs(-9223372036854775807 - 1) }} {{ -(-9223372036854775807 - 1) }} {{ 9223372036854775808 }}
+@php $i = 9223372036854775807; $i++; $j = -9223372036854775807; $j -= 5; @endphp
+{{ $i }} {{ $j }}
+B],
+    'php casts' => ['main' => <<<'B'
+{{ (int) '1e3' }} {{ (int) '99999999999999999999' }} {{ (int) '-99999999999999999999' }} {{ (int) (10000000000000000000 * 1.0) }} {{ (int) ' 42abc' }} {{ (float) '1.5abc' }} {{ 012 }} {{ intval('9.99e2') }}
+B],
+    'php comparison' => ['main' => <<<'B'
+{{ json_encode(['1' == '01', '10' == '1e1', ' 1' == '1 ', 'abc' == 0, '1' == ' 1', 'a' == 'A', null == false, '0.0' == '0', '' == null]) }}
+{{ json_encode([['a' => 1, 'b' => 2] == ['b' => 2, 'a' => 1], [[1]] == [['1']], [1] == [2], [1, 2] === [1, 2], ['a' => null] == ['b' => null]]) }}
+{{ json_encode([9223372036854775807 == 9223372036854775806, 9223372036854775807 > '9223372036854775806', '9223372036854775808' == '9223372036854775809']) }}
+{{ json_encode([[1] > 5, [1] > 'x', 5 < [], [1, 2] < [1, 3], [2] > [1, 2], [1, 2] <=> [1, 1], ['a' => 1] < ['b' => 1], ['a' => 1] > ['b' => 1], ['a' => 1] <=> ['b' => 1]]) }}
+{{ json_encode([max([1, 2], 9), max('abc', 5), min('10', 9)]) }}
+B],
+    'php string offsets' => ['main' => <<<'B'
+@php $s = 'héllo'; @endphp
+{{ $s[0] }}{{ $s[-1] }}{{ 'abc'[1] }}{{ 'abc'['2'] }}{{ $s[9] ?? 'none' }}{{ isset($s[-1]) ? 1 : 0 }}{{ isset($s[-9]) ? 1 : 0 }}{{ strlen($s[1]) }}{{ $s[3] }}
+B],
+    'php array keys' => ['main' => <<<'B'
+{{ json_encode(['a' => 1, 'b' => 2, 'a' => 3]) }} {{ json_encode([true => 'b', '1' => 'c']) }} {{ json_encode([-5 => 'a', 'b']) }} {{ json_encode([5 => 'a', 'b', 2 => 'c', 'd']) }}
+@php $a = [-3 => 1]; $a[] = 2; @endphp
+{{ json_encode($a) }}
+B],
+    'php string escapes' => ['main' => <<<'B'
+{!! json_encode("\v\e\f\0\101\x41\u{e9}\u{1F600}\q\x") !!} {!! json_encode('\v\101\u{e9}') !!}
+@php $a = null; @endphp
+[{{ "$a?->b" }}]
+B],
+    'php string functions' => ['main' => <<<'B'
+{{ strtoupper('éa') }} {{ strtolower('ÉA') }} {{ mb_strtoupper('éa') }} {{ lcfirst('Élan') }} {{ lcfirst('ABC') }} {{ ucwords('a-b c', '-') }}
+{{ trim('abcxcba', 'a..c') }} {{ json_encode(explode(',', 'a,b,c', 2)) }} {{ json_encode(explode(',', 'a,b,c', -1)) }} {{ json_encode(explode(',', 'a,b', 0)) }}
+{!! nl2br("a\nb\r\nc\rd\n\re\n\nf") !!} {!! nl2br("a\nb", false) !!}
+{!! htmlspecialchars("\"'&amp;<", ENT_NOQUOTES) !!} {!! htmlspecialchars("\"'&amp;<", ENT_COMPAT) !!} {!! htmlspecialchars("\"'&amp;<", ENT_QUOTES, 'UTF-8', false) !!}
+{{ substr('abc', 1, 9223372036854775807) }}
+B],
+    'php sprintf' => ['main' => <<<'B'
+{{ sprintf('%.2f %.0f %.2f %f', 1.005, 0.5, 1234567890123456789, 'x') }} {{ sprintf('%e %.0e %E', 12345.678, 0, 0.00012) }} {{ sprintf('%u', -1) }}
+{{ sprintf("[%-05d|%-05.1f|%-'x5s|%'*6d|%08s|%08.2f|%+05d]", 3, 1.5, 'ab', 7, -5, -1.5, 5) }}
+B],
+    'php rounding' => ['main' => <<<'B'
+{{ round(1.005, 2) }} {{ round(5.055, 2) }} {{ round(-2.5) }} {{ round(1234.5678, -2) }} {{ round(0.285, 2) }}
+{{ number_format(1.005, 2) }} {{ number_format(1234567890123456789, 2) }} {{ number_format(-1234567, -3) }} {{ number_format(-0.001, 2) }} {{ number_format(0.1, 20) }}
+B],
+    'php preg_replace' => ['main' => <<<'B'
+{{ preg_replace('/(a)(b)?/', '$2|$1|$3|$10|${1}0|\\1|\\\\1|\\$1|$|$a', 'ab') }} {{ preg_replace('/a+/U', '-', 'aa') }}
+B],
+    'php json date' => ['main' => <<<'B'
+{!! json_encode(\Illuminate\Support\Carbon::parse('2024-01-01 10:20:30')) !!}
+B],
+    'str helpers' => ['main' => <<<'B'
+{{ Str::title("WORLD-x élan o'neil x_y") }} {{ Str::ucfirst('élan') }} {{ Str::studly('éa b') }} {{ Str::snake('fooBar', '-') }}
+{{ Str::limit('日本語テキスト', 5) }} {{ Str::limit('ab  cd', 3) }} {{ Str::limit('ééé', 3) }}
+{{ __(':name :Name :NAME :b :B', ['name' => 'élan', 'b' => 'xy']) }} {{ trans_choice('one|many', -1) }}
+B],
+    'data_get wildcard' => ['main' => <<<'B'
+@php $rows = [['name' => 'Ada', 'tags' => [['t' => 1], ['t' => 2]]], ['name' => 'Bo', 'tags' => [['t' => 3]]]]; @endphp
+{{ json_encode(data_get($rows, '*.name')) }} {{ json_encode(data_get($rows, '*.tags.*.t')) }} {{ json_encode(data_get($rows, '*.nope')) }} {{ data_get($rows, 'x.*', 'd') }} {{ data_get($rows, '{last}.name') }}
+{{ json_encode(Arr::get($rows, '*.name')) }} {{ Arr::get(['a.b' => 1], 'a.b') }} {{ Arr::get($rows, '1.name') }}
+B],
+    'collection arguments' => ['main' => <<<'B'
+{{ collect([1, '1'])->unique()->count() }}{{ collect([1, '1'])->unique(null, true)->count() }} {{ collect([1, '1'])->search('1', true) }} {{ collect([3, 1, 2])->sort(fn ($a, $b) => $b <=> $a)->implode(',') }} {{ json_encode(collect([1, 2, 3])->slice(1, 9223372036854775807)) }}
+B],
+    'error bag arguments' => ['main' => <<<'B'
+{{ $errors->has('title', 'nope') ? 1 : 0 }}{{ $errors->has('title') ? 1 : 0 }} {!! $errors->first('title', '<b>:message</b>') !!}{!! implode($errors->all('<li>:message</li>')) !!}
+B],
+    'loop break one' => ['main' => '@foreach([1, 2] as $x)@foreach([1, 2, 3] as $y)@break(1)@endforeach{{ $x }}@endforeach @foreach([1, 2] as $x)@continue(1){{ $x }}@endforeach|'],
+    // The closing tag of PHP swallows the line break before the parent view.
+    'extends after echo' => ['main' => "@extends('p')\n{{ 5 }}", 'p' => 'hi'],
+    'extends after if' => ['main' => "@extends('p')\n@if(1) q @endif", 'p' => 'hi'],
+    'extends after component' => ['main' => "@extends('p')\nq\n<x-a />\n", 'p' => 'hi', 'components.a' => 'A'],
+    'extends after text' => ['main' => "@extends('p')\n{{ 5 }} z\n", 'p' => 'hi'],
+    'extends after class' => ['main' => "@extends('p')\n@class(['a'])", 'p' => 'hi'],
+    'strtotime false' => ['main' => <<<'B'
+@foreach(['N/A', '-', '  ', '', '15/01/2024', 'none', 'TBD', 'unknown date', '2024-13-01', '2024-02-32', '2023-2024', '12', '2024-01-05', '2024-01-05 10:00'] as $text)
+{{ ($ts = strtotime($text)) ? date('Y-m-d H:i', $ts) : 'none' }}
+@endforeach
+{{ strtotime('2024-01-05', 5) }} {{ strtotime('now', 5) }}
+B],
+    'sort callbacks' => ['main' => <<<'B'
+{{ collect([3, 1, 2])->sort(fn ($a, $b) => $a > $b)->implode(',') }} {{ collect([3, 1, 2])->sort(fn ($a, $b) => $a < $b)->implode(',') }} {{ json_encode(collect([3, 1, 2])->sort(fn ($a, $b) => $a > $b)) }} {{ collect([3, 1, 2])->sort(fn ($a, $b) => false)->implode(',') }}
+{{ collect([3, 1, 2])->sort(0)->implode(',') }} {{ collect([3, 1, 2])->sortDesc(0)->implode(',') }} {{ collect([3, 1, 2])->sortBy(fn ($x) => $x > 1)->implode(',') }} {{ collect([3, 1, 2])->sortBy(fn ($x) => $x, 0, true)->implode(',') }} {{ json_encode(collect(['b' => 1, 'c' => 2, 'a' => 3])->sortKeys(0, true)) }}
+B],
+    'optional arguments' => ['main' => <<<'B'
+@php $a = [1, [2, 3], [4, [5]]]; $k = ['b' => 2, 'a' => 1, 'c' => 3]; @endphp
+{{ count($a, 0) }} {{ count($a, 1) }} {{ strpos('hello world', 'w', 0) }} {{ strpos('hello', 'l', 3) }} {{ strpos('hello', 'l', -1) }} {{ substr_count('ababab', 'ab', 1) }} {{ substr_count('ababab', 'ab', 0, -1) }}
+{{ round(2.5, 0, 1) }} {{ round(2.5, 0, 2) }} {{ round(2.5, 0, 3) }} {{ round(3.5, 0, 3) }} {{ round(2.5, 0, 4) }} {{ round(2.4, 0, 2) }} {{ intval('12', 0) }} {{ intval('0x1A', 16) }} {{ intval('012', 0) }} {{ intval('1A', 16) }} {{ intval(12, 8) }}
+{{ json_encode($a, 0, 512) }} {{ json_encode(array_keys([1, 2, '1'], 1)) }} {{ json_encode(array_keys([1, 2, '1'], '1', true)) }} {{ json_encode(array_map(fn ($x, $y) => $x.$y, [1, 2], [3])) }} {{ json_encode(array_map(null, [1, 2], [3])) }}
+{{ json_encode(array_filter($k, fn ($key) => $key != 'a', 2)) }} {{ json_encode(array_filter($k, fn ($v, $key) => $v > 1 && $key != 'c', 1)) }} {{ optional(5, fn ($x) => $x + 1) }}{{ optional(null, fn ($x) => 1) }}
+{{ json_encode(collect($a)->flatten(1)) }} {{ json_encode(collect($a)->flatten(0)) }} {{ json_encode(Arr::flatten($a, 1)) }} {{ json_encode(collect([1, 2, 3])->chunk(2, true)) }} {{ json_encode(collect([1, 2, 3])->chunk(2, false)) }}
+{{ json_encode(collect([['a' => 1], ['a' => 2], ['a' => 1]])->groupBy('a', true)) }} {{ collect([['a' => 1], ['a' => '1']])->whereIn('a', [1], true)->count() }}{{ collect([['a' => 1], ['a' => '1']])->whereNotIn('a', [1], true)->count() }}
+{{ now('UTC')->format('Y-m-d H') == now()->format('Y-m-d H') ? 1 : 0 }} {{ (now('Asia/Tokyo')->format('H') - now()->format('H') + 24) % 24 }} {{ today('Asia/Tokyo')->format('H:i') }} {{ \Illuminate\Support\Carbon::parse('2024-07-05 10:00', 'America/New_York')->format('H:i U') }} {{ \Illuminate\Support\Carbon::parse('2024-07-05T10:00:00Z', 'Asia/Tokyo')->format('H:i') }}
+{{ __('a', [], 'en') }} {{ __('a', [], 'fr') }} {{ trans_choice('one|many', 2, [], 'en') }} {{ Str::contains('Hello', 'ELL', true) ? 1 : 0 }}
+{{ Str::limit('hello world', 3, '...', false) }} {{ Str::limit('hello world foo', 8, '...', true) }} {{ Str::limit('hello world foo', 11, '...', true) }} {{ Js::from(['a' => 'x/y'], 64) }} {{ Js::from([1], 0, 512) }}
+{!! htmlspecialchars('it\'s "q"', 11) !!} {!! htmlspecialchars('it\'s "q"', 51) !!} {!! htmlspecialchars('it\'s "q"', 1) !!} {{ preg_replace('/^a/A', 'z', 'aa') }} {{ preg_replace('/ab/x', 'z', 'ab') }}
+B],
+    'string offsets, markup and signs' => ['main' => <<<'B'
+{{ isset('abc'[true]) ? 1 : 0 }}{{ isset('abc'[1.7]) ? 1 : 0 }}{{ isset('abc'[5.5]) ? 1 : 0 }}{{ isset('abc'['1.7']) ? 1 : 0 }} {{ [] < $markup ? 1 : 0 }}{{ $markup < [] ? 1 : 0 }}{{ $markup > [1] ? 1 : 0 }}{{ [] == $markup ? 1 : 0 }}
+{{ preg_replace('/(a)(b)/', '[$01][\02][${01}][$00]', 'ab') }} {{ json_encode((float) '-0') }} {{ (float) '-0' }} {{ json_encode([1, 2, 5 => 'a', 'b', 5 => 'c', 'd']) }} {{ json_encode([...[1, 2], ...['a' => 1], ...['a' => 2], 3]) }}
+B],
+    'odd numbers in text' => ['main' => <<<'B'
+@foreach(['-', '-abc', '+', '.', '-0', '-.0', '-5x', '- 5'] as $x){{ (float) $x }} @endforeach {{ sprintf('%.1f', '-0') }}
+@php $max = '9223372036854775807'; $over = '9223372036854775808'; $more = '9223372036854775809'; @endphp
+{{ $max == $over ? 1 : 0 }}{{ $over == $more ? 1 : 0 }}{{ $over == '9223372036854775808.0' ? 1 : 0 }} {{ $max <=> $over }} {{ $more <=> $over }} {{ '-9223372036854775809' <=> '-9223372036854775808' }} {{ '1e999' == '2e999' ? 1 : 0 }}
+{{ collect([$max, $over])->unique()->count() }} {{ collect(['5', '5.0', '05', 'a'])->unique()->implode('|') }} {{ collect(['1,5', '１', "\t5", 'null', '5 ', 'abc', '1e400'])->unique()->count() }}
+{{ collect([3, 1, 2])->sort(fn () => -1.5)->implode(',') }} {{ collect([3, 1, 2])->sort(fn () => 0.5)->implode(',') }}
+B],
+    'strtotime false for odd text' => ['main' => <<<'B'
+@foreach(['1700000000', '12345678', '2024.01.02', 'IV', 'XII', 'iv', '-', '+', '-abc', '0', '1234567', '99999', '2024.13.02', '24.12.02 10:00', '1000000', '5 x', '2023/24', 'v 2', '10am-2'] as $text){{ ($ts = strtotime($text)) ? $ts : 'none' }} @endforeach
+B],
+    'limit with tags' => ['main' => <<<'B'
+{!! Str::limit('a <b class=">">bold</b> text here', 3, '...', true) !!} {!! Str::limit('a <b>bold</b> text here', 8, '...', true) !!} {!! Str::limit('1 < 2 and 3 > 2 ok', 7, '...', true) !!} {!! Str::limit('abc def <', 5, '...', true) !!}
+{{ Js::from('x', JSON_PRETTY_PRINT) }} {{ Js::from(1.5, JSON_PRETTY_PRINT) }} {{ Js::from([], JSON_PRETTY_PRINT) }} {{ Js::from(['a' => [1, []]], JSON_PRETTY_PRINT) }}
+B],
 ];

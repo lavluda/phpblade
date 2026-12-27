@@ -21,7 +21,7 @@ type Component func(attributes Scope) (view string, data Scope, err error)
 type attributeBag struct{ entries []Entry }
 
 func bagVal(entries []Entry) Val {
-	return Val{Kind: KindObject, Obj: &attributeBag{entries: entries}, Safe: true}
+	return Val{Kind: KindObject, Obj: &attributeBag{entries: entries}, Safe: true, nested: nesting(entries)}
 }
 
 func (b *attributeBag) Property(name string) (Val, bool) {
@@ -178,7 +178,9 @@ func (b *attributeBag) Call(method string, args []Val) (Val, error) {
 		styles, err := cssStyles(arg(args, 0))
 		return bagVal(b.merge([]Entry{{Key: StrKey("style"), Val: StrVal(styles)}}, true)), err
 	case "prepends":
-		return ObjectVal(appendable{arg(args, 0)}), nil
+		v := ObjectVal(appendable{arg(args, 0)})
+		v.nested = arg(args, 0).nested + 1
+		return v, nil
 	case "only", "except":
 		if arg(args, 0).IsNull() {
 			return bagVal(b.entries), nil
@@ -305,7 +307,7 @@ type componentSlot struct {
 }
 
 func slotVal(html string, attributes []Entry) Val {
-	return Val{Kind: KindObject, Obj: &componentSlot{html: html, attributes: attributes}, Safe: true}
+	return Val{Kind: KindObject, Obj: &componentSlot{html: html, attributes: attributes}, Safe: true, nested: nesting(attributes)}
 }
 
 func (s *componentSlot) String() string { return s.html }

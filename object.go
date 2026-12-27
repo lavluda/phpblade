@@ -86,7 +86,7 @@ func (b *errorBag) Call(method string, args []Val) (Val, error) {
 			return NullVal(), err
 		}
 	}
-	matching := func() []string {
+	matching := func(key string) []string {
 		if len(args) == 0 {
 			return b.all()
 		}
@@ -102,18 +102,40 @@ func (b *errorBag) Call(method string, args []Val) (Val, error) {
 		}
 		return b.messages[key]
 	}
-	switch strings.ToLower(method) {
-	case "has":
-		return BoolVal(len(matching()) > 0), nil
-	case "first":
-		if m := matching(); len(m) > 0 {
-			return StrVal(m[0]), nil
+	// formatted fills the optional format argument, such as '<li>:message</li>'.
+	formatted := func(messages []string, format Val) ([]string, error) {
+		text, err := format.ToPHPString()
+		if err != nil || text == "" {
+			return messages, err
 		}
-		return StrVal(""), nil
+		if strings.Contains(text, ":key") {
+			return nil, NewError(method + "(): :key is not supported in the format")
+		}
+		out := make([]string, len(messages))
+		for i, message := range messages {
+			out[i] = strings.ReplaceAll(text, ":message", message)
+		}
+		return out, nil
+	}
+	switch strings.ToLower(method) {
+	case "has": // every one of the names
+		names, err := stringArgs(args, len(args))
+		if len(args) == 0 {
+			names = []string{""}
+		}
+		return BoolVal(!slices.ContainsFunc(names, func(name string) bool { return len(matching(name)) == 0 })), err
+	case "first":
+		m, err := formatted(matching(key), arg(args, 1))
+		if err != nil || len(m) == 0 {
+			return StrVal(""), err
+		}
+		return StrVal(m[0]), nil
 	case "get":
-		return listOfStrings(matching()), nil
+		m, err := formatted(matching(key), arg(args, 1))
+		return listOfStrings(m), err
 	case "all":
-		return listOfStrings(b.all()), nil
+		m, err := formatted(b.all(), arg(args, 0))
+		return listOfStrings(m), err
 	case "getbag": // only the default bag holds messages
 		if key == "" || key == "default" {
 			return ObjectVal(b), nil

@@ -3,6 +3,7 @@ package blade
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -113,6 +114,10 @@ type Template struct {
 	Literal []string
 	// Imports holds the `use` statements of the view: name to class.
 	Imports map[string]string
+
+	// The PHP of the view ends with `?>`, which swallows the line break that
+	// Laravel puts before the parent view.
+	endsInTag bool
 }
 
 // Options tells the compiler about custom directives.
@@ -135,7 +140,11 @@ func Compile(source string) (*Template, error) {
 
 // CompileWith is Compile for templates that use custom directives.
 func CompileWith(source string, options Options) (*Template, error) {
-	c := &compiler{source: stripComments(source), template: &Template{}, options: options}
+	return compile(source, 0, options)
+}
+
+func compile(source string, level int, options Options) (*Template, error) {
+	c := &compiler{source: stripComments(source), template: &Template{}, options: options, level: level}
 	nodes, end, err := c.block(nil)
 	if err != nil {
 		return nil, err
@@ -145,6 +154,10 @@ func CompileWith(source string, options Options) (*Template, error) {
 	}
 	if c.template.Extends != "" || c.template.ExtendsExpr != nil {
 		nodes = trimLeadingNewlines(nodes)
+	}
+	if len(nodes) > 0 && c.swallowed != len(c.source) {
+		last := nodes[len(nodes)-1].Kind
+		c.template.endsInTag = last != NodeText && last != NodeClass // class="..." ends with a quote
 	}
 	c.template.Nodes = nodes
 	return c.template, nil
@@ -210,9 +223,16 @@ type compiler struct {
 	text     strings.Builder
 	template *Template
 	options  Options
+	level    int // of nesting, see maxLevel
+
+	swallowed int // position after the last line break that a tag swallowed
 }
 
 func (c *compiler) block(closers []string) ([]Node, *blockEnd, error) {
+	if c.level += blockLevels; c.level > maxLevel {
+		return nil, nil, errTooDeep
+	}
+	defer func() { c.level -= blockLevels }()
 	var nodes []Node
 
 	for c.position < len(c.source) {
@@ -335,7 +355,10 @@ func (c *compiler) swallowLineBreak() {
 		c.position += 2
 	} else if strings.HasPrefix(rest, "\n") {
 		c.position++
+	} else {
+		return
 	}
+	c.swallowed = c.position
 }
 
 func hasPHPTag(rest string) bool {
@@ -647,7 +670,11 @@ func (c *compiler) statement(nodes *[]Node, name, lower, args string, hasArgs bo
 		if lower == "continue" {
 			node.Kind = NodeContinue
 		}
-		if hasArgs {
+		if levels, err := strconv.Atoi(strings.TrimSpace(args)); err == nil {
+			if levels > 1 {
+				return NewError(fmt.Sprintf("@%s(%d) is not supported: it leaves several loops", name, levels))
+			}
+		} else if hasArgs {
 			cond, err := Parse(args)
 			if err != nil {
 				return err
@@ -1196,7 +1223,7 @@ func (c *compiler) tagAttributes(i int, name string) (attributes []Attribute, en
 			if ok { // ::name is the literal attribute :name
 				attr.Name = bound
 			}
-			inner, err := CompileWith(value, c.options)
+			inner, err := compile(value, c.level, c.options)
 			if err != nil {
 				return nil, 0, false, err
 			}

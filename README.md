@@ -131,10 +131,20 @@ A `Renderer` is for one request: do not share it between goroutines.
 - `echo` inside a closure
 - A block opened in one branch and closed outside it, such as an `@component` inside
   `@if` with its `@endcomponent` after `@endif`
+- `@break(2)` and `@continue(2)`, which leave more than one loop
 - Plural rules other than English in `trans_choice()`
 
-Compiling such a template returns an error (the plural rule is the exception). Like
-Blade, an unknown `@name` is printed as text (CSS has many); `Template.Literal` lists the
+Compiling such a template returns an error (the plural rule is the exception). When the
+view renders, these are errors, as ignoring them would print something wrong:
+
+- sort flags other than 0, the by-reference count of `str_replace()`, and a pattern
+  modifier or flag that this package does not know
+- a locale argument of `__()` other than `en`, when `Env.Translate` is set
+- a date that PHP's `strtotime()` reads and this package does not, such as `1/2/2024` or
+  `+1 day`. Text that is not a date, such as `N/A`, gives `false` as in PHP
+- views, blocks, expressions or arrays that are nested too deeply (thousands of levels)
+
+Like Blade, an unknown `@name` is printed as text (CSS has many); `Template.Literal` lists the
 ones followed by `(`, so you can notice a directive you forgot to register.
 
 There is also a [Rust version](https://github.com/lavluda/phpblade-rs).

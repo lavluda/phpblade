@@ -62,7 +62,7 @@ func KeyFromVal(v Val) (Key, error) {
 	case KindNull:
 		return StrKey(""), nil
 	case KindFloat:
-		return IntKey(int64(v.Float)), nil
+		return IntKey(floatToInt(v.Float)), nil
 	default:
 		return Key{}, NewError("Illegal offset type")
 	}
@@ -341,15 +341,16 @@ func parseOffset(text string) (int, bool) {
 
 // Val represents a PHP value as templates see it.
 type Val struct {
-	Kind  Kind
-	Bool  bool
-	Int   int64
-	Float float64
-	Str   string
-	Array []Entry
-	Date  Date
-	Obj   Object // set for KindObject
-	Safe  bool   // a string that is already HTML: {{ }} prints it as it is
+	Kind   Kind
+	Bool   bool
+	nested int32 // how deep arrays are nested in the value, set when it is made
+	Int    int64
+	Float  float64
+	Str    string
+	Array  []Entry
+	Date   Date
+	Obj    Object // set for KindObject
+	Safe   bool   // a string that is already HTML: {{ }} prints it as it is
 }
 
 // HTMLVal returns a string that {{ }} prints without escaping, like Laravel's
@@ -364,6 +365,16 @@ func ObjectVal(o Object) Val {
 	return Val{Kind: KindObject, Obj: o}
 }
 
+// nesting is how deep an array with these entries is nested. Comparing, printing
+// and flattening recurse that deep, so Eval has a limit for it.
+func nesting(entries []Entry) int32 {
+	deepest := int32(0)
+	for i := range entries {
+		deepest = max(deepest, entries[i].Val.nested)
+	}
+	return deepest + 1
+}
+
 func timeFromUnix(seconds int64) time.Time { return time.Unix(seconds, 0).UTC() }
 
 func NullVal() Val           { return Val{Kind: KindNull} }
@@ -371,7 +382,7 @@ func BoolVal(b bool) Val     { return Val{Kind: KindBool, Bool: b} }
 func IntVal(n int64) Val     { return Val{Kind: KindInt, Int: n} }
 func FloatVal(f float64) Val { return Val{Kind: KindFloat, Float: f} }
 func StrVal(s string) Val    { return Val{Kind: KindStr, Str: s} }
-func ArrayVal(e []Entry) Val { return Val{Kind: KindArray, Array: e} }
+func ArrayVal(e []Entry) Val { return Val{Kind: KindArray, Array: e, nested: nesting(e)} }
 func DateVal(d Date) Val     { return Val{Kind: KindDate, Date: d} }
 
 // ValFromAny converts a JSON-decoded Go value (or struct/map/slice) into a PHP Val.
@@ -633,46 +644,51 @@ func (v Val) StrictEq(other Val) bool {
 
 // LooseEq implements PHP == for the value types templates compare.
 func (v Val) LooseEq(other Val) bool {
-	if v.Kind == KindNull && other.Kind == KindNull {
+	if v.Kind == KindArray && other.Kind == KindArray {
+		if len(v.Array) != len(other.Array) {
+			return false
+		}
+		at := other.finder()
+		for i, entry := range v.Array {
+			match, ok := at(i, entry.Key)
+			if !ok || !entry.Val.LooseEq(match) {
+				return false
+			}
+		}
 		return true
 	}
-	if v.Kind == KindNull && other.Kind == KindStr {
-		return other.Str == ""
-	}
-	if v.Kind == KindStr && other.Kind == KindNull {
-		return v.Str == ""
-	}
-	if v.Kind == KindNull || v.Kind == KindBool || other.Kind == KindNull || other.Kind == KindBool {
-		return v.IsTruthy() == other.IsTruthy()
-	}
-	if v.Kind == KindInt && other.Kind == KindInt {
-		return v.Int == other.Int
-	}
-	if (v.Kind == KindInt || v.Kind == KindFloat) && (other.Kind == KindInt || other.Kind == KindFloat) {
-		lf, _ := v.asFloat64()
-		rf, _ := other.asFloat64()
-		return lf == rf
-	}
-	if (v.Kind == KindInt || v.Kind == KindFloat) && other.Kind == KindStr {
-		parsed, err := strconv.ParseFloat(strings.TrimSpace(other.Str), 64)
-		if err != nil {
-			return false
-		}
-		lf, _ := v.asFloat64()
-		return parsed == lf
-	}
-	if v.Kind == KindStr && (other.Kind == KindInt || other.Kind == KindFloat) {
-		parsed, err := strconv.ParseFloat(strings.TrimSpace(v.Str), 64)
-		if err != nil {
-			return false
-		}
-		rf, _ := other.asFloat64()
-		return parsed == rf
+	if v.Kind == KindObject && other.Kind == KindObject {
+		return v.StrictEq(other)
 	}
 	if v.Kind == KindStr && other.Kind == KindStr {
-		return v.Str == other.Str
+		if v.Str == other.Str {
+			return true
+		}
+		if v.Str == "" || other.Str == "" || v.Str[0] > '9' || other.Str[0] > '9' {
+			return false // only two numbers can be equal in another way
+		}
 	}
-	return v.StrictEq(other)
+	return compareValues(v, other) == 0
+}
+
+// finder returns Get for many keys, of which each is likely at position i.
+func (v Val) finder() func(i int, key Key) (Val, bool) {
+	var positions map[Key]int
+	return func(i int, key Key) (Val, bool) {
+		if i < len(v.Array) && v.Array[i].Key.Equal(key) {
+			return v.Array[i].Val, true
+		}
+		if positions == nil {
+			positions = make(map[Key]int, len(v.Array))
+			for i, entry := range v.Array {
+				positions[entry.Key] = i
+			}
+		}
+		if i, ok := positions[key]; ok {
+			return v.Array[i].Val, true
+		}
+		return NullVal(), false
+	}
 }
 
 func (v Val) asFloat64() (float64, bool) {
@@ -697,11 +713,12 @@ func phpFloat(value float64) string {
 	if math.IsInf(value, -1) {
 		return "-INF"
 	}
-	if value == math.Trunc(value) && math.Abs(value) < 1e15 {
-		return strconv.FormatInt(int64(value), 10)
-	}
+	return floatText(strconv.FormatFloat(value, 'e', 13, 64), 14, "E")
+}
 
-	text := fmt.Sprintf("%.14e", value)
+// floatText lays out scientific notation like C's %G, with PHP's 1.0E+25 for a
+// single digit.
+func floatText(text string, precision int, mark string) string {
 	mantissa, expStr, _ := strings.Cut(text, "e")
 	exponent, _ := strconv.Atoi(expStr)
 	sign := ""
@@ -720,7 +737,7 @@ func phpFloat(value float64) string {
 		digits = "0"
 	}
 
-	if exponent >= -5 && exponent < 15 {
+	if exponent >= -4 && exponent < precision {
 		if exponent >= 0 {
 			split := exponent + 1
 			var whole, fraction string
@@ -738,11 +755,9 @@ func phpFloat(value float64) string {
 		return sign + "0." + strings.Repeat("0", -exponent-1) + digits
 	}
 
-	first := digits[:1]
 	rest := digits[1:]
-	m := first
-	if rest != "" {
-		m = first + "." + rest
+	if rest == "" {
+		rest = "0"
 	}
 	expSign := "+"
 	absExp := exponent
@@ -750,5 +765,5 @@ func phpFloat(value float64) string {
 		expSign = "-"
 		absExp = -exponent
 	}
-	return fmt.Sprintf("%s%sE%s%d", sign, m, expSign, absExp)
+	return fmt.Sprintf("%s%s.%s%s%s%d", sign, digits[:1], rest, mark, expSign, absExp)
 }

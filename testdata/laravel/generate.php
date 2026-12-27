@@ -5,6 +5,7 @@
 //	composer require laravel/framework   (in an empty directory)
 //	php testdata/laravel/generate.php /path/to/that/directory/vendor
 
+error_reporting(E_ALL & ~E_DEPRECATED); // a Laravel app logs these, it does not print them
 require $argv[1].'/autoload.php';
 
 use Illuminate\Config\Repository;
