@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -351,6 +352,36 @@ type Val struct {
 	Date   Date
 	Obj    Object // set for KindObject
 	Safe   bool   // a string that is already HTML: {{ }} prints it as it is
+	room   *room  // set for an array that push() made
+}
+
+// room is the storage of an array that push() made, with space for more. It makes
+// a loop of pushes linear: only the value that ends where used ends may append.
+type room struct {
+	entries []Entry
+	used    atomic.Int64
+	offset  int64 // of the next key from the number of entries
+}
+
+// pushed returns the array v with more values at the end. v stays as it is.
+func (v Val) pushed(values []Val) Val {
+	n, total := len(v.Array), len(v.Array)+len(values)
+	if len(values) == 0 {
+		return v
+	}
+	r, nested := v.room, v.nested
+	if r == nil || n == 0 || total > len(r.entries) || &r.entries[0] != &v.Array[0] ||
+		!r.used.CompareAndSwap(int64(n), int64(total)) {
+		nested = nesting(v.Array)
+		r = &room{entries: make([]Entry, 2*total), offset: nextKey(v.Array).Int - int64(n)}
+		r.used.Store(int64(total))
+		copy(r.entries, v.Array)
+	}
+	for i, value := range values {
+		r.entries[n+i] = Entry{Key: IntKey(int64(n+i) + r.offset), Val: value}
+		nested = max(nested, value.nested+1)
+	}
+	return Val{Kind: KindArray, Array: r.entries[:total:total], nested: nested, room: r}
 }
 
 // HTMLVal returns a string that {{ }} prints without escaping, like Laravel's

@@ -59,6 +59,7 @@ type Env struct {
 	level   int               // of nesting, see maxLevel
 	current *int              // the level of the last expression, where a closure goes on
 	imports map[string]string // `use` statements of the view being rendered
+	closure *closure          // the closure being run
 }
 
 // className resolves a name that the view imported with `use`.
@@ -163,6 +164,7 @@ type Expr struct {
 	Captures   []string // nil captures the whole scope
 	Statements []Statement
 	Arms       []Arm
+	unused     bool // a method call whose result nothing reads
 }
 
 // Arm is one arm of a match expression; nil Conditions is default.
@@ -1551,7 +1553,8 @@ func (e *Expr) Eval(scope Scope, env Env) (Val, error) {
 		return checked(staticOn(on, e.Method, vals, env))
 
 	case ExprMethod:
-		return checked(callMethod(e, scope, env))
+		v, _, err := callMethod(e, scope, env)
+		return checked(v, err)
 
 	case ExprProperty:
 		base, err := e.Left.Eval(scope, env)
@@ -2358,35 +2361,136 @@ func typeName(v Val) string {
 	return [...]string{"null", "bool", "int", "float", "string", "array", "object", "object"}[v.Kind]
 }
 
-func callMethod(e *Expr, scope Scope, env Env) (Val, error) {
-	tv, err := e.Left.Eval(scope, env)
+// callMethod also returns the place of the collection that push() changed.
+func callMethod(e *Expr, scope Scope, env Env) (Val, *Expr, error) {
+	var tv Val
+	var place *Expr
+	var err error
+	if e.Method == "push" || e.Member != nil { // the computed name may be push
+		tv, place, err = pushTarget(e.Left, scope, env)
+	} else {
+		tv, err = e.Left.Eval(scope, env)
+	}
 	if err != nil {
-		return NullVal(), err
+		return NullVal(), nil, err
 	}
 	if tv.IsNull() && e.NullSafe {
-		return NullVal(), nil
+		return NullVal(), nil, nil
 	}
 	method, err := e.memberName(e.Method, scope, env)
 	if err != nil {
-		return NullVal(), err
+		return NullVal(), nil, err
 	}
 	vals, err := evalAll(e.Args, scope, env)
 	if err != nil {
-		return NullVal(), err
+		return NullVal(), nil, err
 	}
 	switch tv.Kind {
 	case KindObject:
 		if m, ok := tv.Obj.(Methods); ok {
-			return m.Call(method, vals)
+			v, err := m.Call(method, vals)
+			return v, nil, err
 		}
-		return NullVal(), NewError(fmt.Sprintf("Call to undefined method %s()", method))
+		return NullVal(), nil, NewError(fmt.Sprintf("Call to undefined method %s()", method))
 	case KindArray:
-		return arrayMethod(tv, method, vals, env)
+		if method == "push" && place != nil {
+			v, err := pushTo(place, vals, scope, env)
+			return v, place, err
+		}
+		if method == "push" && e.unused {
+			return NullVal(), nil, NewError("push() cannot change this value: put it in a variable first")
+		}
+		v, err := arrayMethod(tv, method, vals, env)
+		return v, nil, err
 	case KindDate:
-	default:
-		return NullVal(), NewError(fmt.Sprintf("Call to a member function %s() on %s", method, typeName(tv)))
+		v, err := dateMethod(tv, method, vals, env)
+		return v, nil, err
 	}
+	return NullVal(), nil, NewError(fmt.Sprintf("Call to a member function %s() on %s", method, typeName(tv)))
+}
 
+// pushTarget evaluates what push() is called on, and where that can be changed.
+func pushTarget(e *Expr, scope Scope, env Env) (Val, *Expr, error) {
+	if env.level++; env.level > maxLevel {
+		return NullVal(), nil, errTooDeep
+	}
+	if e.Kind == ExprMethod { // ->push(1)->push(2) changes the same collection twice
+		v, place, err := callMethod(e, scope, env)
+		v, err = checked(v, err)
+		return v, place, err
+	}
+	place, err := e.place(scope, env)
+	if err != nil {
+		return NullVal(), nil, err
+	}
+	if place != nil {
+		e = place
+	}
+	v, err := e.Eval(scope, env)
+	return v, place, err
+}
+
+// place is a variable, element or property with its keys evaluated, so that
+// reading and then assigning it runs them once. It is nil for other expressions.
+func (e *Expr) place(scope Scope, env Env) (*Expr, error) {
+	if env.level++; env.level > maxLevel {
+		return nil, errTooDeep
+	}
+	if e.Kind == ExprVar {
+		name, err := e.variableName(scope, env)
+		return &Expr{Kind: ExprVar, Name: name}, err
+	}
+	if e.Kind != ExprProperty && (e.Kind != ExprIndex || e.Right == nil) {
+		return nil, nil
+	}
+	left, err := e.Left.place(scope, env)
+	if err != nil || left == nil {
+		return nil, err
+	}
+	out := &Expr{Kind: e.Kind, Left: left, NullSafe: e.NullSafe}
+	if e.Kind == ExprProperty {
+		out.Name, err = e.memberName(e.Name, scope, env)
+		return out, err
+	}
+	key, err := e.Right.Eval(scope, env)
+	out.Right = &Expr{Kind: ExprLit, Lit: key}
+	return out, err
+}
+
+func pushTo(place *Expr, vals []Val, scope Scope, env Env) (Val, error) {
+	root := place
+	for root.Left != nil {
+		root = root.Left
+	}
+	if env.closure != nil && env.closure.holds(root.Name, scope[root.Name]) {
+		return NullVal(), NewError(fmt.Sprintf("push() in a closure cannot change $%s outside it", root.Name))
+	}
+	return assign(place, scope, env, func(old Val, _ bool) (Val, error) {
+		if old.Kind != KindArray {
+			return NullVal(), NewError("Call to a member function push() on " + typeName(old))
+		}
+		return old.pushed(vals), nil
+	})
+}
+
+// markUnused marks the method call that gives the value of a statement.
+func (e *Expr) markUnused() {
+	switch e.Kind {
+	case ExprMethod:
+		e.unused = true
+	case ExprAnd, ExprOr:
+		e.Right.markUnused()
+	case ExprSilence:
+		e.Left.markUnused()
+	case ExprTernary:
+		if e.WhenTrue != nil {
+			e.WhenTrue.markUnused()
+		}
+		e.WhenFalse.markUnused()
+	}
+}
+
+func dateMethod(tv Val, method string, vals []Val, env Env) (Val, error) {
 	format := func(layout string) (Val, error) {
 		out, err := tv.Date.Format(layout)
 		return StrVal(out), err

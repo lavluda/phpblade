@@ -574,7 +574,7 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 		}
 		return ArrayVal(mergeEntries(entries, other)), nil
 	case "push":
-		return ArrayVal(append(slices.Clone(entries), mergeKeys(entries, args)...)), nil
+		return target.pushed(args), nil
 	case "only", "except":
 		names := args
 		if more, ok := entriesOf(args[0]); ok {
@@ -603,7 +603,6 @@ func arrayMethod(target Val, method string, args []Val, env Env) (Val, error) {
 	return NullVal(), NewError(fmt.Sprintf("Call to a member function %s() on array", method))
 }
 
-// mergeKeys numbers values appended after the entries of an array.
 // sortedOrder is the order that sorting values gives, by position. PHP compares
 // neighbours from left to right and Go from right to left, which matters when
 // compare does not order the values, as '10' < '9a' < '9e0' < '10'.
@@ -614,15 +613,6 @@ func sortedOrder(values []Val, compare func(a, b Val) int) []int {
 	}
 	slices.SortStableFunc(order, func(a, b int) int { return -compare(values[b], values[a]) })
 	return order
-}
-
-func mergeKeys(entries []Entry, values []Val) []Entry {
-	next := nextKey(entries).Int
-	out := make([]Entry, len(values))
-	for i, v := range values {
-		out[i] = Entry{Key: IntKey(next + int64(i)), Val: v}
-	}
-	return out
 }
 
 // join glues values, using final before the last one.
