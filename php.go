@@ -640,7 +640,9 @@ func (in *interpreter) statement(s *Statement) error {
 
 // ---- assignment ----
 
-// Settable is implemented by objects whose properties a template may assign.
+// Settable is implemented by objects whose properties a template may assign, also
+// through push(). The object itself changes, so make one per render: never share
+// it between requests, or goroutines, unless SetProperty allows for that.
 type Settable interface {
 	SetProperty(name string, value Val)
 }

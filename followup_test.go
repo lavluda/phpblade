@@ -1,7 +1,9 @@
 package blade_test
 
 import (
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,4 +158,42 @@ func TestPushInALoopIsLinear(t *testing.T) {
 	if took := time.Since(start); took > 20*time.Second {
 		t.Errorf("99,000 pushes took %v", took)
 	}
+}
+
+// Run with -race: parallel renders may share everything but objects.
+func TestSharedDataStaysUnchanged(t *testing.T) {
+	var built blade.Val // by push(), so it has room for more
+	keep := blade.Env{Functions: map[string]blade.Func{"keep": func(args []blade.Val) (blade.Val, error) {
+		built = args[0]
+		return blade.NullVal(), nil
+	}}}
+	render(t, keep, blade.MapViews{"main": `@php $c = collect([1]); $c->push(2); $c->push(3); keep($c); @endphp`}, nil)
+
+	data := blade.Scope{
+		"plain":  blade.ValFromAny([]any{1, 2, 3}),
+		"built":  built,
+		"nested": blade.ArrayVal([]blade.Entry{{Key: blade.KeyFromName("in"), Val: built}}),
+	}
+	env := blade.Env{Shared: blade.Scope{"shared": built}}
+	change := `@php foreach ([1, 2] as $x) { $plain->push($n); $built->push($n); $nested['in']->push($n); $shared->push($n); } $plain[0] = $n; $built[0] = $n; @endphp`
+	show := `{{ $plain->implode(',') }} {{ $built->implode(',') }} {{ $nested['in']->implode(',') }} {{ $shared->implode(',') }}`
+
+	var wg sync.WaitGroup
+	for i := range 40 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			own := blade.Scope{"n": blade.IntVal(int64(i))}
+			for name, v := range data {
+				own[name] = v
+			}
+			got, err := blade.NewRenderer(blade.MapViews{"main": change + show}, env).Render("main", own)
+			want := strings.ReplaceAll("N,2,3,N,N N,2,3,N,N 1,2,3,N,N 1,2,3,N,N", "N", strconv.Itoa(i))
+			if err != nil || got != want {
+				t.Errorf("got %q, %v, want %q", got, err, want)
+			}
+		}()
+	}
+	wg.Wait()
+	check(t, env, data, map[string]string{show: "1,2,3 1,2,3 1,2,3 1,2,3"})
 }

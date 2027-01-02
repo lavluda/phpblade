@@ -124,6 +124,12 @@ Set `NoDoubleEncode` if your application calls `Blade::withoutDoubleEncoding()`.
 
 A `Renderer` is for one request: do not share it between goroutines.
 
+A template can change a `blade.Record`, and any object of yours that implements `Settable`,
+with `$record->name = ...` or `$record->items->push(...)`. Make a new one for each render,
+also for `Env.Shared` and `Env.Services`. If requests share one, they see each other's
+changes, and parallel renders can end the program with "concurrent map writes". Plain data
+and collections without such objects are safe to share: a template changes only its own copy.
+
 ## Not supported
 
 - PHP classes, functions, `try`/`throw`, by-reference variables and named arguments,

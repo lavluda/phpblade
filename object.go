@@ -28,7 +28,9 @@ type Iterable interface {
 	Entries() []Entry
 }
 
-// Record is an Object assembled from maps.
+// Record is an Object assembled from maps. A template can change its properties,
+// by assigning them or with push(), so make one per render: never share a Record
+// between requests or goroutines.
 type Record struct {
 	Properties map[string]Val
 	Methods    map[string]Func
