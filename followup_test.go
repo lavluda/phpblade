@@ -3,6 +3,7 @@ package blade_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	blade "github.com/lavluda/phpblade"
 )
@@ -105,4 +106,54 @@ func TestCarbon(t *testing.T) {
 		`{{ basename('/a/b/photo.png') }}|{{ basename('/a/b/photo.png', '.png') }}|{{ basename('dir/') }}`: "photo.png|photo|dir",
 		`{!! addslashes('it\'s "q" \\') !!}`:                                                               `it\'s \"q\" \\`,
 	})
+}
+
+// In PHP these change a collection that this package cannot reach.
+func TestPushThatWouldBeLostIsAnError(t *testing.T) {
+	fixed := blade.Scope{"fixed": blade.ObjectVal(holder{})}
+	for source, message := range map[string]string{
+		`@php $g = collect([collect()]); $g->first()->push(1); @endphp`:                              "push() cannot change this value",
+		`@php $g = ['a' => collect()]; true && data_get($g, 'a')->push(1)->push(2); @endphp`:         "push() cannot change this value",
+		`@php $c = collect(); collect([1])->each(function ($r) use ($c) { $c->push($r); }); @endphp`: "cannot change $c outside it",
+		`@php $c = collect([1]); collect([1])->each(fn ($r) => $c->push($r)); @endphp`:               "cannot change $c outside it",
+		`@php $fixed->items->push(1); @endphp`:                                                       `Attempt to assign property "items"`,
+		`@php $none[0]->push(1); @endphp`:                                                            "Undefined variable $none",
+	} {
+		out, err := blade.NewRenderer(blade.MapViews{"main": source}, blade.Env{}).Render("main", fixed)
+		if err == nil || !strings.Contains(err.Error(), message) {
+			t.Errorf("%s\n got %q, %v\nwant an error with %q", source, out, err, message)
+		}
+	}
+}
+
+// holder is an object whose properties a template cannot assign.
+type holder struct{}
+
+func (holder) Property(string) (blade.Val, bool) { return blade.ValFromAny([]any{}), true }
+
+func TestPushLeavesOtherValues(t *testing.T) {
+	record := &blade.Record{Properties: map[string]blade.Val{"items": blade.ValFromAny([]any{1})}}
+	data := pets()
+	data["record"] = blade.ObjectVal(record)
+	check(t, blade.Env{}, data, map[string]string{
+		`@php $pets->push(1); $record->items->push(2); @endphp{{ $pets->count() }} {{ $record->items->implode(',') }}`: "3 1,2",
+		// Both copies start from the same storage.
+		`@php $a = collect([1]); $a->push(2); $b = $a; $a->push(3); $b->push(4); @endphp{{ $a->implode(',') }} {{ $b->implode(',') }}`: "1,2,3 1,2,4",
+		`{{ $empty?->$unknown() }}|`:                    "|",
+		`{{ collect([1])->push(2)->push(3)->count() }}`: "3",
+	})
+	if n := len(data["pets"].Array); n != 2 {
+		t.Errorf("the data of the program has %d pets, want 2", n)
+	}
+}
+
+// Copying the collection for every push takes minutes here.
+func TestPushInALoopIsLinear(t *testing.T) {
+	start := time.Now()
+	check(t, blade.Env{}, nil, map[string]string{
+		`@php $c = collect(); for ($i = 0; $i < 99000; $i++) { $c->push($i); } @endphp{{ $c->count() }} {{ $c->last() }}`: "99000 98999",
+	})
+	if took := time.Since(start); took > 20*time.Second {
+		t.Errorf("99,000 pushes took %v", took)
+	}
 }

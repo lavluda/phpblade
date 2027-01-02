@@ -486,4 +486,22 @@ B],
 {!! Str::limit('a <b class=">">bold</b> text here', 3, '...', true) !!} {!! Str::limit('a <b>bold</b> text here', 8, '...', true) !!} {!! Str::limit('1 < 2 and 3 > 2 ok', 7, '...', true) !!} {!! Str::limit('abc def <', 5, '...', true) !!}
 {{ Js::from('x', JSON_PRETTY_PRINT) }} {{ Js::from(1.5, JSON_PRETTY_PRINT) }} {{ Js::from([], JSON_PRETTY_PRINT) }} {{ Js::from(['a' => [1, []]], JSON_PRETTY_PRINT) }}
 B],
+    'collection push' => ['main' => <<<'B'
+@php $items = collect(); foreach ([1,2,3] as $r) { $items->push($r * 2); } @endphp {{ $items->count() }}@foreach($items as $i) {{ $i }}@endforeach
+@php $c = collect([1]); $c->push(2)->push(3, 4); $n = $c->push(5)->count(); @endphp {{ $n }} {{ $c->implode(',') }} {{ $c->push(6)->sum() }} {{ $c->count() }}
+@php $g = ['a' => collect(), 'b' => ['c' => collect([1])]]; $g['a']->push('x'); $g['b']['c']->push(2); $k = 'a'; $g[$k]->push('y'); @endphp {{ $g['a']->implode(',') }} {{ $g['b']['c']->implode(',') }}
+@php $g = [collect(), collect(), collect()]; $i = 0; $g[$i++]->push('x')->push('y'); $g[$i++]->push('z'); @endphp {{ $i }} {{ $g[0]->count() }}{{ $g[1]->count() }}{{ $g[2]->count() }}
+@php $o = (object) ['list' => collect()]; $o->list->push(1); $f = 'list'; $o->$f->push(2); $v = 'o'; $$v->list->push(3); @endphp {{ $o->list->implode(',') }}
+@php $c = collect(); $c->push($c->count())->push($c->count()); $c->push($c->push('in')->count()); @endphp {{ $c->implode(',') }}
+@php $c = collect(['a' => 1, 7 => 2]); $c->push(3); $c->push(4); @endphp {{ json_encode($c) }}
+@php $c = collect([1]); $c?->push(2); $z = null; $z?->push(1); $m = 'push'; $c->$m(3); @$c->push(4); @endphp {{ $c->implode(',') }}
+@php $c = collect(); $c->push(); $c->push(null); $c->push([1, [2]]); @endphp {{ json_encode($c) }}
+@php $s = collect([1, 2])->map(function ($x) { $o = collect(); $o->push($x); $o->push($x); return $o->count(); }); @endphp {{ $s->implode(',') }}
+@php $a = collect([1, 2]); $b = $a->map(fn ($x) => $x); $a->push(3); $b->push(4); $d = collect($a->all()); $a->push(5); $d->push(6); @endphp {{ $a->implode(',') }} {{ $b->implode(',') }} {{ $d->implode(',') }}
+@php $c = collect(); true && $c->push(1); false ? $c->push(2) : $c->push(3); $x = collect([1])->push(2)->push(3); @endphp {{ $c->implode(',') }} {{ $x->implode(',') }}
+@php $c = collect([1,2]); foreach ($c as $x) { $c->push($x * 10); if ($c->count() > 9) break; } @endphp {{ $c->implode(',') }}
+B],
+    'collection push in a loop' => ['main' => <<<'B'
+@php $c = collect(); @endphp @foreach([1,2] as $x)@php($c->push($x)) @endforeach {{ $c->implode(',') }}
+B],
 ];

@@ -143,6 +143,13 @@ view renders, these are errors, as ignoring them would print something wrong:
 - a date that PHP's `strtotime()` reads and this package does not, such as `1/2/2024` or
   `+1 day`. Text that is not a date, such as `N/A`, gives `false` as in PHP
 - views, blocks, expressions or arrays that are nested too deeply (thousands of levels)
+- a `push()` whose change would be lost: on a collection captured by a closure, on a
+  property that your object does not let templates assign, or on a result such as
+  `$groups->first()->push(1);` used as a statement
+
+`push()` changes the variable, array element or property it is called on. A collection is
+copied when it is assigned, looped over, or passed to a view or closure. In PHP all of these
+are the same object, so after `$b = $a; $b->push(1);` this package leaves `$a` as it was.
 
 Like Blade, an unknown `@name` is printed as text (CSS has many); `Template.Literal` lists the
 ones followed by `(`, so you can notice a directive you forgot to register.

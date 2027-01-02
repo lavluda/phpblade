@@ -246,6 +246,7 @@ func (p *parser) statement() ([]Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	expr.markUnused()
 	return []Statement{{Expr: expr}}, p.end()
 }
 
@@ -833,12 +834,24 @@ type closure struct {
 
 func (*closure) Property(string) (Val, bool) { return NullVal(), false }
 
+// holds reports whether the variable still has the array that the closure
+// captured. In PHP a collection there is the one outside the closure.
+func (c *closure) holds(name string, v Val) bool {
+	if slices.ContainsFunc(c.expr.Params, func(p Param) bool { return p.Name == name }) {
+		return false
+	}
+	old, ok := c.captured[name]
+	return ok && old.Kind == KindArray && v.Kind == KindArray && len(old.Array) == len(v.Array) &&
+		(len(v.Array) == 0 || &old.Array[0] == &v.Array[0])
+}
+
 func (c *closure) Invoke(args []Val) (Val, error) {
 	env := c.env
 	if *env.calls >= maxDepth {
 		return NullVal(), NewError("closures are nested too deeply")
 	}
 	*env.calls++
+	env.closure = c
 	env.level = *env.current // of the caller, not of where the closure was made
 	defer func() {
 		*env.calls--
